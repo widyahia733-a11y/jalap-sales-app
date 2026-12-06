@@ -121,6 +121,9 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
             final mergedRow = meta != null
                 ? <String, dynamic>{...raw, ...meta}
                 : raw;
+            if (mergedRow['REPRS_CODE']?.toString().contains('@') == true) {
+              mergedRow.remove('REPRS_CODE');
+            }
             final branchNum =
                 UserProfileModel.resolveBranchNumber(mergedRow['branch_id']);
             final branchLabel = branchNum != null &&
@@ -414,15 +417,16 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
     final TextEditingController rPhoneCtrl = TextEditingController(
       text: existingRep?.rPhone ?? '',
     );
-    final TextEditingController reprsCodeCtrl = TextEditingController(
-      text: existingRep?.reprsCode ?? '',
-    );
-    final TextEditingController passwordCtrl = TextEditingController();
-
     int selectedBranchId = existingRep?.branchNumber ?? 1;
     if (!_branchesMap.containsKey(selectedBranchId)) {
       selectedBranchId = _branchesMap.keys.first;
     }
+    final TextEditingController reprsCodeCtrl = TextEditingController(
+      text: existingRep != null
+          ? existingRep.effectiveReprsCode
+          : 'REP-${selectedBranchId.toString().padLeft(2, '0')}',
+    );
+    final TextEditingController passwordCtrl = TextEditingController();
     String selectedWCode = existingRep != null &&
             existingRep.wCode.trim().isNotEmpty
         ? existingRep.wCode.trim()
@@ -435,6 +439,9 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
       selectedWCode = _warehouses.first.wCode;
     }
     bool warehouseManuallyEdited = isEditing;
+    bool reprsCodeManuallyEdited = isEditing &&
+        existingRep.reprsCode.trim().isNotEmpty &&
+        !existingRep.reprsCode.contains('@');
     bool isActive = existingRep?.isActive ?? true;
     bool isSaving = false;
     bool obscurePass = true;
@@ -461,7 +468,11 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
               final username = usernameCtrl.text.trim();
               final phone = phoneCtrl.text.trim();
               final rPhone = rPhoneCtrl.text.trim();
-              final reprsCode = reprsCodeCtrl.text.trim();
+              final rawReprsCode = reprsCodeCtrl.text.trim();
+              final reprsCode =
+                  (rawReprsCode.isNotEmpty && !rawReprsCode.contains('@'))
+                      ? rawReprsCode
+                      : 'REP-${selectedBranchId.toString().padLeft(2, '0')}';
               final password = passwordCtrl.text;
               final branchName =
                   _branchesMap[selectedBranchId] ?? 'فرع صنعاء';
@@ -525,8 +536,7 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                 await OfflineSyncService.instance.saveRepOnyxMetadata(
                   targetRepId,
                   <String, dynamic>{
-                    'REPRS_CODE':
-                        reprsCode.isNotEmpty ? reprsCode : username,
+                    'REPRS_CODE': reprsCode,
                     'REPRS_A_NAME': fullName,
                     'R_MOBILE': phone,
                     'R_PHONE': rPhone,
@@ -812,11 +822,12 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                             Expanded(
                               child: TextFormField(
                                 controller: reprsCodeCtrl,
+                                onChanged: (_) => reprsCodeManuallyEdited = true,
                                 textDirection: TextDirection.ltr,
                                 textAlign: TextAlign.right,
                                 decoration: InputDecoration(
                                   labelText: 'رمز المندوب (REPRS_CODE)',
-                                  hintText: 'اختياري',
+                                  hintText: 'مثال: REP-04',
                                   prefixIcon: const Icon(Icons.qr_code_rounded),
                                   border: OutlineInputBorder(
                                     borderRadius: BorderRadius.circular(14),
@@ -853,6 +864,10 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                                     branchNumber: val,
                                     warehouses: _warehouses,
                                   ).wCode;
+                                }
+                                if (!reprsCodeManuallyEdited) {
+                                  reprsCodeCtrl.text =
+                                      'REP-${val.toString().padLeft(2, '0')}';
                                 }
                               });
                             }
@@ -1463,6 +1478,41 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                                                     const SizedBox(width: 4),
                                                     Text(
                                                       rep.effectiveWCode,
+                                                      textDirection:
+                                                          TextDirection.ltr,
+                                                      style: const TextStyle(
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 10,
+                                                  vertical: 5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: AppConstants
+                                                      .cleanLightGrey,
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    const Icon(
+                                                      Icons.qr_code_rounded,
+                                                      size: 14,
+                                                      color: Colors.black54,
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    Text(
+                                                      rep.effectiveReprsCode,
                                                       textDirection:
                                                           TextDirection.ltr,
                                                       style: const TextStyle(

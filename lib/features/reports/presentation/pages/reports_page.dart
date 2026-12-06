@@ -4,7 +4,9 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/audit_log_service.dart';
+import '../../../../core/utils/excel_exporter.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 import '../../../auth/data/models/user_profile_model.dart';
 
@@ -25,6 +27,8 @@ class FieldReportRecord {
   final int cartonQty;
   final String status;
   final DateTime timestamp;
+  final String wCode;
+  final String wName;
 
   const FieldReportRecord({
     required this.id,
@@ -42,6 +46,8 @@ class FieldReportRecord {
     required this.cartonQty,
     required this.status,
     required this.timestamp,
+    this.wCode = '',
+    this.wName = '',
   });
 
   bool get isAudit => recordType == 'audit';
@@ -142,6 +148,8 @@ class _ReportsPageState extends State<ReportsPage> {
 
         // 2. جلب جميع المناديب والمشرفين من جدول users_profiles
         try {
+          final repOnyxMeta =
+              await _offlineSync.getRepOnyxMetadataMapAsync();
           final List<dynamic> userRows = await supabase
               .from(AppConstants.tableUsersProfiles)
               .select(
@@ -152,15 +160,20 @@ class _ReportsPageState extends State<ReportsPage> {
           final List<UserProfileModel> loadedReps = <UserProfileModel>[];
           for (final raw in userRows) {
             if (raw is Map<String, dynamic>) {
+              final rId = raw['id']?.toString() ?? '';
+              final meta = repOnyxMeta[rId];
+              final mergedRaw = meta != null
+                  ? <String, dynamic>{...raw, ...meta}
+                  : raw;
               final bNum =
-                  UserProfileModel.resolveBranchNumber(raw['branch_id']);
+                  UserProfileModel.resolveBranchNumber(mergedRaw['branch_id']);
               final bLabel = (bNum != null && _branchesMap.containsKey(bNum))
                   ? _branchesMap[bNum]!
                   : UserProfileModel.resolveBranchName(
-                      raw['branch_id'],
-                      role: raw['role']?.toString(),
+                      mergedRaw['branch_id'],
+                      role: mergedRaw['role']?.toString(),
                     );
-              final model = UserProfileModel.fromJson(raw).copyWith(
+              final model = UserProfileModel.fromJson(mergedRaw).copyWith(
                 branchId: bLabel,
                 branchNumber: bNum ?? 1,
               );
@@ -224,6 +237,11 @@ class _ReportsPageState extends State<ReportsPage> {
                       DateTime.now();
 
               if (qty > 0) {
+                final resolvedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+                  wCode: repProfile?.effectiveWCode,
+                  branchNumber: branchNum,
+                  branchName: branchLabel,
+                );
                 combined.add(
                   FieldReportRecord(
                     id: 'AUD-${raw['id'] ?? dt.millisecondsSinceEpoch}',
@@ -241,6 +259,8 @@ class _ReportsPageState extends State<ReportsPage> {
                     cartonQty: qty,
                     status: 'معتمد',
                     timestamp: dt,
+                    wCode: resolvedWh.wCode,
+                    wName: resolvedWh.wName,
                   ),
                 );
               }
@@ -286,6 +306,11 @@ class _ReportsPageState extends State<ReportsPage> {
                       DateTime.now();
 
               if (qty > 0) {
+                final resolvedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+                  wCode: repProfile?.effectiveWCode,
+                  branchNumber: branchNum,
+                  branchName: branchLabel,
+                );
                 combined.add(
                   FieldReportRecord(
                     id: 'ORD-${raw['id'] ?? dt.millisecondsSinceEpoch}',
@@ -303,6 +328,8 @@ class _ReportsPageState extends State<ReportsPage> {
                     cartonQty: qty,
                     status: statusArabic,
                     timestamp: dt,
+                    wCode: resolvedWh.wCode,
+                    wName: resolvedWh.wName,
                   ),
                 );
               }
@@ -333,6 +360,13 @@ class _ReportsPageState extends State<ReportsPage> {
         if (!alreadyInCombined && qty > 0) {
           final product = AlRabieCatalog.findBySkuOrId(sku) ??
               AlRabieCatalog.items.first;
+          final localBranch = local['branch_name']?.toString() ?? 'فرع صنعاء';
+          final localWCode =
+              (local['W_CODE'] ?? local['w_code'])?.toString().trim() ?? '';
+          final resolvedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+            wCode: localWCode.isNotEmpty ? localWCode : null,
+            branchName: localBranch,
+          );
           combined.add(
             FieldReportRecord(
               id: local['reference_no']?.toString() ??
@@ -342,7 +376,7 @@ class _ReportsPageState extends State<ReportsPage> {
               repName: local['rep_name']?.toString() ?? 'مندوب ميداني',
               repUsername: local['rep_username']?.toString() ?? '',
               branchId: 1,
-              branchName: local['branch_name']?.toString() ?? 'فرع صنعاء',
+              branchName: localBranch,
               customerName:
                   local['customer_name']?.toString() ?? 'عميل ميداني عام',
               productCode: product.code,
@@ -352,6 +386,9 @@ class _ReportsPageState extends State<ReportsPage> {
               cartonQty: qty,
               status: 'محفوظ',
               timestamp: dt,
+              wCode: resolvedWh.wCode,
+              wName: (local['W_NAME'] ?? local['w_name'])?.toString().trim() ??
+                  resolvedWh.wName,
             ),
           );
         }
@@ -698,15 +735,81 @@ class _ReportsPageState extends State<ReportsPage> {
     return '$y-$m-$d  $hh:$mm';
   }
 
-  /// تصدير ومشاركة التقرير المفلتر بصيغة CSV وجدول ملخص جاهز للمشاركة
+  /// تصدير وتحميل التقرير المفلتر كملف Excel فعلي (`.xlsx`) داعم للعربية مع إبقاء خيار النسخ
   Future<void> _exportOrShareFilteredReport(
     List<FieldReportRecord> records,
     int totalCartons,
     int uniqueItemsCount,
   ) async {
+    final now = DateTime.now();
+    final fileStamp =
+        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+    final fileName = 'jalap_sales_report_$fileStamp.xlsx';
+
+    final List<List<ExcelCellValue>> excelRows = <List<ExcelCellValue>>[
+      <ExcelCellValue>[
+        ExcelCellValue.text(
+          'تقرير نظام جلب الميداني - أصناف الربيع (${_formatDateTime(now)})',
+          styleIndex: 2,
+        ),
+      ],
+      <ExcelCellValue>[
+        ExcelCellValue.text(
+          'إجمالي الكراتين: $totalCartons كرتون | عدد العمليات: ${records.length} | الأصناف المشمولة: $uniqueItemsCount صنفاً',
+          styleIndex: 2,
+        ),
+      ],
+      const <ExcelCellValue>[
+        ExcelCellValue.text('التاريخ والوقت', styleIndex: 1),
+        ExcelCellValue.text('نوع الحركة', styleIndex: 1),
+        ExcelCellValue.text('المندوب', styleIndex: 1),
+        ExcelCellValue.text('الفرع', styleIndex: 1),
+        ExcelCellValue.text('كود المخزن (W_CODE)', styleIndex: 1),
+        ExcelCellValue.text('العميل', styleIndex: 1),
+        ExcelCellValue.text('رقم الصنف (I_CODE)', styleIndex: 1),
+        ExcelCellValue.text('اسم الصنف', styleIndex: 1),
+        ExcelCellValue.text('الكمية (كرتون)', styleIndex: 1),
+        ExcelCellValue.text('الحالة', styleIndex: 1),
+      ],
+      ...records.map(
+        (r) => <ExcelCellValue>[
+          ExcelCellValue.text(_formatDateTime(r.timestamp)),
+          ExcelCellValue.text(r.recordTypeArabic),
+          ExcelCellValue.text(r.repName),
+          ExcelCellValue.text(r.branchName),
+          ExcelCellValue.text(r.wCode),
+          ExcelCellValue.text(r.customerName),
+          ExcelCellValue.text(r.productCode),
+          ExcelCellValue.text(r.productName),
+          ExcelCellValue.number(r.cartonQty),
+          ExcelCellValue.text(r.status),
+        ],
+      ),
+    ];
+
+    Future<String?> downloadExcelFile() async {
+      return ExcelExporter.exportAndDownloadXlsx(
+        fileName: fileName,
+        sheetName: 'تقرير جلب الميداني',
+        rows: excelRows,
+        columnWidths: const <double>[
+          18,
+          14,
+          24,
+          18,
+          16,
+          24,
+          16,
+          34,
+          15,
+          14,
+        ],
+      );
+    }
+
     final buffer = StringBuffer();
     buffer.writeln(
-      'تقرير نظام جلب الميداني - أصناف الربيع (${_formatDateTime(DateTime.now())})',
+      'تقرير نظام جلب الميداني - أصناف الربيع (${_formatDateTime(now)})',
     );
     buffer.writeln(
       'إجمالي الكراتين: $totalCartons كرتون | عدد العمليات: ${records.length} | الأصناف المشمولة: $uniqueItemsCount صنفاً',
@@ -715,26 +818,34 @@ class _ReportsPageState extends State<ReportsPage> {
       '-------------------------------------------------------------------------',
     );
     buffer.writeln(
-      'التاريخ والوقت,نوع الحركة,المندوب,الفرع / المخزن,العميل,رقم الصنف (SKU),اسم الصنف,الكمية (كرتون),الحالة',
+      'التاريخ والوقت,نوع الحركة,المندوب,الفرع,كود المخزن,العميل,رقم الصنف (SKU),اسم الصنف,الكمية (كرتون),الحالة',
     );
 
     for (final r in records) {
       buffer.writeln(
-        '${_formatDateTime(r.timestamp)},${r.recordTypeArabic},${r.repName},${r.branchName},${r.customerName},${r.productCode},${r.productName},${r.cartonQty},${r.status}',
+        '${_formatDateTime(r.timestamp)},${r.recordTypeArabic},${r.repName},${r.branchName},${r.wCode},${r.customerName},${r.productCode},${r.productName},${r.cartonQty},${r.status}',
       );
     }
 
     final csvText = buffer.toString();
-    await Clipboard.setData(ClipboardData(text: csvText));
+    String? exportedPath;
+    bool downloadSucceeded = false;
+    try {
+      exportedPath = await downloadExcelFile();
+      downloadSucceeded = exportedPath != null && exportedPath.isNotEmpty;
+    } catch (e) {
+      debugPrint('Excel export info: $e');
+    }
+
     await AuditLogService.instance.logAction(
       userId: 'admin_master',
       userName: 'مشرف النظام',
       userRole: 'admin',
       branchName: _selectedBranchName,
       actionType: 'export_report',
-      targetEntity: 'CSV Report (${records.length} rows)',
+      targetEntity: 'Excel Report (${records.length} rows)',
       details:
-          'تصدير تقرير إداري شامل (${records.length} حركة • $totalCartons كرتون)',
+          'تصدير تقرير Excel (.xlsx) شامل (${records.length} حركة • $totalCartons كرتون)',
     );
 
     if (!mounted) return;
@@ -782,21 +893,25 @@ class _ReportsPageState extends State<ReportsPage> {
                       ),
                     ),
                     const SizedBox(width: 12),
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'تم تجهيز ونسخ التقرير الشامل (CSV / نصي)',
-                            style: TextStyle(
+                            downloadSucceeded
+                                ? 'تم توليد وتحميل ملف Excel (.xlsx) بنجاح'
+                                : 'ملف التقرير الشامل جاهز للتصدير (Excel / CSV)',
+                            style: const TextStyle(
                               fontWeight: FontWeight.w900,
                               fontSize: 16,
                               color: AppConstants.deepNavyBlue,
                             ),
                           ),
                           Text(
-                            'تم نسخ التقرير للحافظة تلقائياً، ويمكنك لصقه في Excel أو WhatsApp',
-                            style: TextStyle(
+                            downloadSucceeded
+                                ? 'اسم الملف: $exportedPath • يدعم اللغة العربية مباشرة في Microsoft Excel'
+                                : 'يمكنك تحميل ملف Excel (.xlsx) أو نسخ التقرير للحافظة',
+                            style: const TextStyle(
                               fontSize: 12,
                               color: Colors.black54,
                             ),
@@ -831,20 +946,26 @@ class _ReportsPageState extends State<ReportsPage> {
                 SizedBox(
                   height: 50,
                   child: FilledButton.icon(
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: csvText));
+                    onPressed: () async {
+                      final path = await downloadExcelFile();
+                      if (!sheetCtx.mounted) return;
                       Navigator.of(sheetCtx).pop();
+                      if (!mounted) return;
                       ScaffoldMessenger.of(context)
                         ..hideCurrentSnackBar()
                         ..showSnackBar(
                           SnackBar(
                             behavior: SnackBarBehavior.floating,
                             backgroundColor: Colors.green.shade800,
-                            content: const Directionality(
+                            content: Directionality(
                               textDirection: TextDirection.rtl,
                               child: Text(
-                                'تم نسخ التقرير الكامل (CSV) إلى الحافظة بنجاح',
-                                style: TextStyle(fontWeight: FontWeight.bold),
+                                path != null
+                                    ? 'تم تحميل ملف Excel ($fileName) بنجاح'
+                                    : 'تم تجهيز ملف Excel بنجاح',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
                             ),
                           ),
@@ -858,14 +979,53 @@ class _ReportsPageState extends State<ReportsPage> {
                       ),
                     ),
                     icon: const Icon(
-                      Icons.copy_all_rounded,
+                      Icons.download_rounded,
                       color: AppConstants.royalGold,
                     ),
                     label: const Text(
-                      'نسخ التقرير وإغلاق النافذة',
+                      'تحميل ملف Excel (.xlsx)',
                       style: TextStyle(
                         fontWeight: FontWeight.w900,
                         fontSize: 15,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  height: 44,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: csvText));
+                      Navigator.of(sheetCtx).pop();
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          const SnackBar(
+                            behavior: SnackBarBehavior.floating,
+                            backgroundColor: AppConstants.deepNavyBlue,
+                            content: Directionality(
+                              textDirection: TextDirection.rtl,
+                              child: Text(
+                                'تم نسخ التقرير الكامل (CSV) إلى الحافظة بنجاح',
+                                style: TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                          ),
+                        );
+                    },
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppConstants.deepNavyBlue,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    icon: const Icon(Icons.copy_all_rounded, size: 18),
+                    label: const Text(
+                      'نسخ البيانات إلى الحافظة (CSV)',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13.5,
                       ),
                     ),
                   ),
@@ -1592,9 +1752,11 @@ class _ReportsPageState extends State<ReportsPage> {
                                           icon: Icons.badge_outlined,
                                           label: record.repName,
                                         ),
-                                        _InfoMetaBadge(
+                                         _InfoMetaBadge(
                                           icon: Icons.warehouse_outlined,
-                                          label: record.branchName,
+                                          label: record.wCode.isNotEmpty
+                                              ? '${record.branchName} • ${record.wCode}'
+                                              : record.branchName,
                                         ),
                                         _InfoMetaBadge(
                                           icon: Icons.storefront_outlined,

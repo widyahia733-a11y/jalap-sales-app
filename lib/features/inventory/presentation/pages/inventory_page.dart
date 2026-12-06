@@ -885,9 +885,22 @@ class _InventoryPageState extends State<InventoryPage> {
     return Scaffold(
       backgroundColor: AppConstants.cleanLightGrey,
       appBar: AppBar(
-        title: Text(
-          'كتالوج وجرد أصناف الربيع ($totalCount صنفاً)',
-          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Flexible(
+              child: Text(
+                'كتالوج وجرد أصناف الربيع',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '($totalCount صنفاً)',
+              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
+            ),
+          ],
         ),
         backgroundColor: AppConstants.deepNavyBlue,
         foregroundColor: Colors.white,

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 import '../../../auth/data/models/user_profile_model.dart';
@@ -305,7 +306,7 @@ class _ProfilePageState extends State<ProfilePage> {
                       style: TextStyle(fontWeight: FontWeight.bold),
                     ),
                     subtitle: Text(
-                      'الأصناف الـ 27 والعملاء والطلبات محفوظة محلياً • آخر تحديث: ${_formatSyncTime(_lastSyncedAt)}',
+                      'جميع أصناف الربيع (${AlRabieCatalog.items.length} صنفاً) والعملاء والطلبات محفوظة محلياً • آخر تحديث: ${_formatSyncTime(_lastSyncedAt)}',
                     ),
                   ),
                 ],

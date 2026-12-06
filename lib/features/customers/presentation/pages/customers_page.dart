@@ -366,7 +366,10 @@ class _CustomersPageState extends State<CustomersPage> {
             if (meta != null) {
               rowMap.addAll(meta);
             }
-            if (rowId.isNotEmpty &&
+            final bool hasExplicitMobileMeta =
+                meta != null && meta.containsKey('C_MOBILE');
+            if (!hasExplicitMobileMeta &&
+                rowId.isNotEmpty &&
                 (rowMap['C_MOBILE']?.toString().trim().isEmpty ?? true) &&
                 localPhonesById.containsKey(rowId)) {
               rowMap['phone'] = localPhonesById[rowId];
@@ -422,7 +425,10 @@ class _CustomersPageState extends State<CustomersPage> {
 
   /// الاتصال السريع بالعميل عبر الهاتف
   Future<void> _callCustomer(FieldCustomerModel customer) async {
-    if (customer.phone.trim().isEmpty) {
+    final effectivePhone = customer.phone.trim().isNotEmpty
+        ? customer.phone.trim()
+        : customer.cPhone.trim();
+    if (effectivePhone.isEmpty) {
       if (mounted) {
         _showInfoSnackBar(
           'لا يوجد رقم هاتف مسجل للعميل "${customer.storeName}"',
@@ -431,19 +437,19 @@ class _CustomersPageState extends State<CustomersPage> {
       }
       return;
     }
-    final uri = Uri(scheme: 'tel', path: customer.phone);
+    final uri = Uri(scheme: 'tel', path: effectivePhone);
     try {
       final launched = await launchUrl(uri);
       if (!launched && mounted) {
         _showInfoSnackBar(
-          'جاري الاتصال بـ ${customer.storeName} على الرقم: ${customer.phone}',
+          'جاري الاتصال بـ ${customer.storeName} على الرقم: $effectivePhone',
           icon: Icons.phone_in_talk_rounded,
         );
       }
     } catch (_) {
       if (mounted) {
         _showInfoSnackBar(
-          'رقم الاتصال بـ "${customer.storeName}": ${customer.phone}',
+          'رقم الاتصال بـ "${customer.storeName}": $effectivePhone',
           icon: Icons.phone_in_talk_rounded,
         );
       }
@@ -746,7 +752,7 @@ class _CustomersPageState extends State<CustomersPage> {
                   'C_PHONE': cPhone,
                   'REP_CODE': effectiveRepCode,
                   'C_GROUP_CODE': groupCode,
-                  if (phone.isNotEmpty) 'phone': phone,
+                  'phone': phone,
                 };
 
                 await _offlineSync.saveCustomerOnyxMetadata(
@@ -1461,15 +1467,31 @@ class _CustomersPageState extends State<CustomersPage> {
                                           color: colorScheme.onSurfaceVariant,
                                         ),
                                         const SizedBox(width: 6),
-                                        Text(
-                                          customer.phone.isEmpty
-                                              ? 'غير مسجل'
-                                              : customer.phone,
-                                          textDirection: TextDirection.ltr,
-                                          style: const TextStyle(
-                                            fontSize: 13.5,
-                                            fontWeight: FontWeight.bold,
-                                          ),
+                                        Builder(
+                                          builder: (context) {
+                                            final displayPhone = customer.phone
+                                                    .trim()
+                                                    .isNotEmpty
+                                                ? customer.phone.trim()
+                                                : customer.cPhone.trim();
+                                            final bool hasPhone =
+                                                displayPhone.isNotEmpty;
+                                            return Text(
+                                              hasPhone
+                                                  ? displayPhone
+                                                  : 'غير مسجل',
+                                              textDirection: hasPhone
+                                                  ? TextDirection.ltr
+                                                  : TextDirection.rtl,
+                                              style: TextStyle(
+                                                fontSize: 13.5,
+                                                fontWeight: FontWeight.bold,
+                                                color: hasPhone
+                                                    ? null
+                                                    : Colors.black54,
+                                              ),
+                                            );
+                                          },
                                         ),
                                       ],
                                     ),

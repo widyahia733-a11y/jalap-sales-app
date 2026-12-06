@@ -56,10 +56,15 @@ class UserProfileModel {
     this.wCode = '',
   });
 
-  /// رمز المندوب المعتمد (`REPRS_CODE`)
-  String get effectiveReprsCode => reprsCode.trim().isNotEmpty
-      ? reprsCode.trim()
-      : (username.trim().isNotEmpty ? username.trim() : id);
+  /// رمز المندوب المعتمد (`REPRS_CODE`) بصيغة كود مندوب متوافق مع الفرع والمخزن
+  String get effectiveReprsCode {
+    final trimmed = reprsCode.trim();
+    if (trimmed.isNotEmpty && !trimmed.contains('@')) {
+      return trimmed;
+    }
+    final bNum = branchNumber ?? 1;
+    return 'REP-${bNum.toString().padLeft(2, '0')}';
+  }
 
   /// اسم المندوب المعتمد (`REPRS_A_NAME`)
   String get reprsAName => fullName;
