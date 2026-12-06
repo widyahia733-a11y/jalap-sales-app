@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -218,6 +219,120 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
             ),
           );
       }
+    }
+  }
+
+  /// تأكيد وحذف المندوب من جدول `users_profiles` وتحديث القائمة فوراً
+  Future<void> _confirmAndDeleteRep(UserProfileModel rep) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Colors.red),
+                SizedBox(width: 8),
+                Text(
+                  'تأكيد حذف المندوب',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+                ),
+              ],
+            ),
+            content: Text(
+              'هل أنت متأكد من حذف المندوب "${rep.fullName}"؟ لا يمكن التراجع عن هذا الإجراء.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red.shade700,
+                ),
+                child: const Text('تأكيد الحذف'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      if (AppConstants.isSupabaseConfigured) {
+        await Supabase.instance.client
+            .from(AppConstants.tableUsersProfiles)
+            .delete()
+            .eq('id', rep.id);
+      }
+
+      if (mounted) {
+        setState(() {
+          _salesReps = _salesReps.where((r) => r.id != rep.id).toList();
+        });
+      }
+
+      await AuditLogService.instance.logAction(
+        userId: 'admin_master',
+        userName: 'مشرف النظام',
+        userRole: 'admin',
+        branchName: rep.branchId ?? 'فرع صنعاء',
+        actionType: 'delete_record',
+        targetEntity: rep.username.isNotEmpty ? rep.username : rep.id,
+        details: 'حذف حساب المندوب "${rep.fullName}" (${rep.branchId ?? ''})',
+      );
+
+      await _loadSalesRepsAndBranches();
+      widget.onRepsChanged?.call();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: AppConstants.deepNavyBlue,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+            content: Directionality(
+              textDirection: TextDirection.rtl,
+              child: Text(
+                'تم حذف المندوب "${rep.fullName}" بنجاح',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        );
+    } catch (error) {
+      debugPrint('Delete sales rep error: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: Colors.red.shade700,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+            content: Directionality(
+              textDirection: TextDirection.rtl,
+              child: Text(
+                'تعذر حذف المندوب: $error',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        );
     }
   }
 
@@ -545,6 +660,9 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                         TextFormField(
                           controller: phoneCtrl,
                           keyboardType: TextInputType.phone,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
                           textDirection: TextDirection.ltr,
                           textAlign: TextAlign.right,
                           decoration: InputDecoration(
@@ -1055,80 +1173,108 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                                     const Divider(height: 18),
                                     Row(
                                       children: [
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 5,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: AppConstants.softRoyalGold,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            border: Border.all(
-                                              color: AppConstants.royalGold,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
+                                        Expanded(
+                                          child: Wrap(
+                                            spacing: 8,
+                                            runSpacing: 6,
                                             children: [
-                                              const Icon(
-                                                Icons.storefront_rounded,
-                                                size: 14,
-                                                color:
-                                                    AppConstants.deepNavyBlue,
-                                              ),
-                                              const SizedBox(width: 5),
-                                              Text(
-                                                rep.branchId ?? 'فرع صنعاء',
-                                                style: const TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w800,
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 10,
+                                                  vertical: 5,
+                                                ),
+                                                decoration: BoxDecoration(
                                                   color:
-                                                      AppConstants.deepNavyBlue,
+                                                      AppConstants.softRoyalGold,
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                  border: Border.all(
+                                                    color:
+                                                        AppConstants.royalGold,
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    const Icon(
+                                                      Icons.storefront_rounded,
+                                                      size: 14,
+                                                      color: AppConstants
+                                                          .deepNavyBlue,
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Text(
+                                                      rep.branchId ??
+                                                          'فرع صنعاء',
+                                                      style: const TextStyle(
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w800,
+                                                        color: AppConstants
+                                                            .deepNavyBlue,
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
                                               ),
+                                              if (rep.phone.isNotEmpty)
+                                                Container(
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 10,
+                                                    vertical: 5,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: AppConstants
+                                                        .cleanLightGrey,
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                      10,
+                                                    ),
+                                                  ),
+                                                  child: Row(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      const Icon(
+                                                        Icons
+                                                            .phone_iphone_rounded,
+                                                        size: 14,
+                                                        color: Colors.black54,
+                                                      ),
+                                                      const SizedBox(width: 4),
+                                                      Text(
+                                                        rep.phone,
+                                                        textDirection:
+                                                            TextDirection.ltr,
+                                                        style: const TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w700,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
                                             ],
                                           ),
                                         ),
-                                        const SizedBox(width: 10),
-                                        if (rep.phone.isNotEmpty)
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                              vertical: 5,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color:
-                                                  AppConstants.cleanLightGrey,
-                                              borderRadius:
-                                                  BorderRadius.circular(10),
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                const Icon(
-                                                  Icons.phone_iphone_rounded,
-                                                  size: 14,
-                                                  color: Colors.black54,
-                                                ),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  rep.phone,
-                                                  textDirection:
-                                                      TextDirection.ltr,
-                                                  style: const TextStyle(
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        const Spacer(),
+                                        const SizedBox(width: 6),
                                         TextButton.icon(
                                           onPressed: () =>
                                               openAddOrEditRepModal(
                                             existingRep: rep,
+                                          ),
+                                          style: TextButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 6,
+                                            ),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize
+                                                .shrinkWrap,
                                           ),
                                           icon: const Icon(
                                             Icons.edit_outlined,
@@ -1136,6 +1282,32 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                                           ),
                                           label: const Text(
                                             'تعديل',
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 12.5,
+                                            ),
+                                          ),
+                                        ),
+                                        TextButton.icon(
+                                          onPressed: () =>
+                                              _confirmAndDeleteRep(rep),
+                                          style: TextButton.styleFrom(
+                                            foregroundColor:
+                                                Colors.red.shade700,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 6,
+                                            ),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize
+                                                .shrinkWrap,
+                                          ),
+                                          icon: const Icon(
+                                            Icons.delete_outline_rounded,
+                                            size: 16,
+                                          ),
+                                          label: const Text(
+                                            'حذف',
                                             style: TextStyle(
                                               fontWeight: FontWeight.bold,
                                               fontSize: 12.5,

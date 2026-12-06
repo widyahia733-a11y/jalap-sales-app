@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -9,9 +10,11 @@ import '../../../../core/utils/offline_sync_service.dart';
 class FieldCustomerModel {
   final String id;
   final String storeName;
+  final int? branchId;
   final String branchName;
   final String region;
   final String phone;
+  final int? channelId;
   final String channel;
   final double latitude;
   final double longitude;
@@ -20,28 +23,51 @@ class FieldCustomerModel {
   const FieldCustomerModel({
     required this.id,
     required this.storeName,
+    this.branchId,
     required this.branchName,
     required this.region,
     required this.phone,
+    this.channelId,
     required this.channel,
     this.latitude = 15.3694,
     this.longitude = 44.1910,
     this.isActive = true,
   });
 
-  factory FieldCustomerModel.fromJson(Map<String, dynamic> json, int index) {
+  factory FieldCustomerModel.fromJson(
+    Map<String, dynamic> json,
+    int index, {
+    Map<int, String>? branchesById,
+    Map<int, String>? channelsById,
+  }) {
+    final int? parsedBranchId = int.tryParse(json['branch_id']?.toString() ?? '');
+    final int? parsedChannelId =
+        int.tryParse(json['channel_id']?.toString() ?? '');
+    final String resolvedBranchName = (parsedBranchId != null &&
+            branchesById != null
+            ? branchesById[parsedBranchId]
+            : null) ??
+        (json['branch_name'] ?? json['branch'] ?? 'فرع صنعاء').toString();
+    final String resolvedChannelName = (parsedChannelId != null &&
+            channelsById != null
+            ? channelsById[parsedChannelId]
+            : null) ??
+        (json['channel'] ?? json['channel_name'] ?? 'سوبر ماركت').toString();
+
     return FieldCustomerModel(
       id: json['id']?.toString() ?? 'CUST-${100 + index}',
-      storeName: (json['name'] ?? json['store_name'] ?? 'عميل جلب ${index + 1}')
+      storeName: (json['customer_name'] ??
+              json['name'] ??
+              json['store_name'] ??
+              'عميل جلب ${index + 1}')
           .toString(),
-      branchName:
-          (json['branch_name'] ?? json['branch'] ?? 'الفرع الرئيسي - صنعاء')
-              .toString(),
-      region: (json['region'] ?? json['address'] ?? 'صنعاء - شارع حدة')
+      branchId: parsedBranchId,
+      branchName: resolvedBranchName,
+      region: (json['governorate'] ?? json['region'] ?? json['address'] ?? '')
           .toString(),
-      phone: (json['phone'] ?? json['mobile'] ?? '771234567').toString(),
-      channel: (json['channel'] ?? json['channel_name'] ?? 'سوبرماركت وتجزئة')
-          .toString(),
+      phone: (json['phone'] ?? json['mobile'] ?? '').toString(),
+      channelId: parsedChannelId,
+      channel: resolvedChannelName,
       latitude: _toDouble(json['latitude'] ?? json['lat'], 15.3694),
       longitude: _toDouble(json['longitude'] ?? json['lng'], 44.1910),
       isActive: json['is_active'] != false,
@@ -51,10 +77,12 @@ class FieldCustomerModel {
   Map<String, dynamic> toJson() {
     return {
       'id': id,
-      'name': storeName,
+      'customer_name': storeName,
+      if (branchId != null) 'branch_id': branchId,
       'branch_name': branchName,
-      'region': region,
+      'governorate': region,
       'phone': phone,
+      if (channelId != null) 'channel_id': channelId,
       'channel': channel,
       'latitude': latitude,
       'longitude': longitude,
@@ -88,29 +116,72 @@ class _CustomersPageState extends State<CustomersPage> {
   final OfflineSyncService _offlineSync = OfflineSyncService.instance;
 
   List<FieldCustomerModel> _customers = [];
+  Map<int, String> _branchesById = Map<int, String>.from(_defaultBranchesById);
+  Map<int, String> _channelsById = Map<int, String>.from(_defaultChannelsById);
   String _selectedChannel = 'الكل';
   String _searchQuery = '';
   bool _isLoading = false;
 
-  /// قنوات البيع المعتمدة في جدول `channels`
-  static const List<String> _salesChannels = [
-    'الكل',
-    'هايبرماركت وأسواق كبرى',
-    'تجار جملة وموزعين',
-    'سوبرماركت وتجزئة',
-    'بقالات وتموينات',
-    'الفنادق والمطاعم (HORECA)',
-  ];
+  /// قنوات البيع المعتمدة في جدول `channels` بقاعدة بيانات Supabase
+  static const Map<int, String> _defaultChannelsById = {
+    1: 'جملة',
+    2: 'سوبر ماركت',
+    3: 'ميني ماركت',
+    4: 'تجزئة',
+    5: 'مطاعم',
+    6: 'بهارات',
+    7: 'عملاء مميزون (VIP)',
+  };
 
-  /// الفروع الفعلية المعتمدة في جدول `branches`
-  static const List<String> _approvedBranches = [
-    'الفرع الرئيسي - صنعاء',
-    'فرع عدن - المعلا',
-    'فرع تعز الميداني',
-    'فرع الحديدة التجاري',
-    'فرع إب والمنطقة الوسطى',
-    'فرع حضرموت - المكلا',
-  ];
+  /// الفروع الفعلية المعتمدة في جدول `branches` بقاعدة بيانات Supabase
+  static const Map<int, String> _defaultBranchesById = {
+    1: 'فرع صنعاء',
+    2: 'فرع عدن',
+    3: 'فرع تعز',
+    4: 'فرع إب',
+    5: 'فرع الحديدة',
+    6: 'فرع المكلا',
+    7: 'فرع ذمار',
+  };
+
+  List<String> get _salesChannels => <String>['الكل', ..._channelsById.values];
+
+  int? _resolveBranchId(String? rawBranch) {
+    if (rawBranch == null || rawBranch.trim().isEmpty) return null;
+    final trimmed = rawBranch.trim();
+    final asInt = int.tryParse(trimmed);
+    if (asInt != null && _branchesById.containsKey(asInt)) return asInt;
+    for (final entry in _branchesById.entries) {
+      final keyword = entry.value.replaceAll('فرع ', '').trim();
+      if (trimmed == entry.value || trimmed.contains(keyword)) {
+        return entry.key;
+      }
+    }
+    if (trimmed.contains('حضرموت')) return 6;
+    return null;
+  }
+
+  bool _isValidUuid(String? value) {
+    if (value == null || value.trim().isEmpty) return false;
+    return RegExp(
+      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+    ).hasMatch(value.trim());
+  }
+
+  String _friendlyErrorMessage(Object error) {
+    if (error is PostgrestException) {
+      if (error.message.trim().isNotEmpty) {
+        return error.message;
+      }
+    }
+    final raw = error.toString();
+    if (raw.contains('SocketException') ||
+        raw.contains('Failed host lookup') ||
+        raw.contains('ClientException')) {
+      return 'تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت';
+    }
+    return raw.length > 120 ? '${raw.substring(0, 120)}...' : raw;
+  }
 
   @override
   void initState() {
@@ -124,33 +195,114 @@ class _CustomersPageState extends State<CustomersPage> {
     super.dispose();
   }
 
-  Future<void> _loadCustomers() async {
-    setState(() => _isLoading = true);
+  Future<void> _loadCustomers({bool showLoader = true}) async {
+    if (showLoader && mounted) {
+      setState(() => _isLoading = true);
+    }
 
     // 1. استرجاع العملاء من الذاكرة المحلية (Offline Cache)
     final cachedCustomersJson = _offlineSync.getCachedCustomers();
     if (cachedCustomersJson.isNotEmpty) {
       _customers = List<FieldCustomerModel>.generate(
         cachedCustomersJson.length,
-        (i) => FieldCustomerModel.fromJson(cachedCustomersJson[i], i),
+        (i) => FieldCustomerModel.fromJson(
+          cachedCustomersJson[i],
+          i,
+          branchesById: _branchesById,
+          channelsById: _channelsById,
+        ),
       );
-    } else {
+    } else if (_customers.isEmpty) {
       _customers = _defaultCustomers();
       await _persistCustomersLocally();
     }
 
     // 2. محاولة المزامنة مع Supabase في حال توفر اتصال
     if (AppConstants.isSupabaseConfigured) {
+      final supabase = Supabase.instance.client;
       try {
-        final rows = await Supabase.instance.client
+        final branchRows = await supabase
+            .from(AppConstants.tableBranches)
+            .select('id, branch_name')
+            .order('id', ascending: true);
+        if (branchRows.isNotEmpty) {
+          final loadedBranches = <int, String>{};
+          for (final row in branchRows) {
+            final bId = int.tryParse(row['id']?.toString() ?? '');
+            final bName = row['branch_name']?.toString().trim() ?? '';
+            if (bId != null && bName.isNotEmpty) {
+              loadedBranches[bId] = bName;
+            }
+          }
+          if (loadedBranches.isNotEmpty) {
+            _branchesById = loadedBranches;
+          }
+        }
+      } catch (error) {
+        debugPrint('Branches lookup info: $error');
+      }
+
+      try {
+        final channelRows = await supabase
+            .from(AppConstants.tableChannels)
+            .select('id, channel_name')
+            .order('id', ascending: true);
+        if (channelRows.isNotEmpty) {
+          final loadedChannels = <int, String>{};
+          for (final row in channelRows) {
+            final cId = int.tryParse(row['id']?.toString() ?? '');
+            final cName = row['channel_name']?.toString().trim() ?? '';
+            if (cId != null && cName.isNotEmpty) {
+              loadedChannels[cId] = cName;
+            }
+          }
+          if (loadedChannels.isNotEmpty) {
+            _channelsById = loadedChannels;
+          }
+        }
+      } catch (error) {
+        debugPrint('Channels lookup info: $error');
+      }
+
+      try {
+        final Map<String, String> localPhonesById = <String, String>{};
+        for (final c in _customers) {
+          if (c.phone.trim().isNotEmpty) {
+            localPhonesById[c.id] = c.phone.trim();
+          }
+        }
+        for (final cached in cachedCustomersJson) {
+          final cId = cached['id']?.toString() ?? '';
+          final cPhone = (cached['phone'] ?? cached['mobile'])?.toString().trim() ?? '';
+          if (cId.isNotEmpty && cPhone.isNotEmpty) {
+            localPhonesById.putIfAbsent(cId, () => cPhone);
+          }
+        }
+
+        final rows = await supabase
             .from(AppConstants.tableCustomers)
-            .select()
+            .select(
+              'id, customer_name, branch_id, channel_id, governorate, assigned_rep_id, created_at',
+            )
+            .order('created_at', ascending: false)
             .limit(40);
 
         if (rows.isNotEmpty) {
           final fetched = <FieldCustomerModel>[];
           for (int i = 0; i < rows.length; i++) {
-            fetched.add(FieldCustomerModel.fromJson(rows[i], i));
+            final rowMap = Map<String, dynamic>.from(rows[i]);
+            final rowId = rowMap['id']?.toString() ?? '';
+            if (rowId.isNotEmpty && localPhonesById.containsKey(rowId)) {
+              rowMap['phone'] = localPhonesById[rowId];
+            }
+            fetched.add(
+              FieldCustomerModel.fromJson(
+                rowMap,
+                i,
+                branchesById: _branchesById,
+                channelsById: _channelsById,
+              ),
+            );
           }
           if (fetched.isNotEmpty) {
             _customers = fetched;
@@ -175,7 +327,7 @@ class _CustomersPageState extends State<CustomersPage> {
 
   /// تبدأ قائمة العملاء فارغة تماماً بدون أي عملاء تجريبيين مسبقين لإتاحة الإضافة اليدوية الحرة
   List<FieldCustomerModel> _defaultCustomers() {
-    return const <FieldCustomerModel>[];
+    return <FieldCustomerModel>[];
   }
 
   List<FieldCustomerModel> get _filteredCustomers {
@@ -194,6 +346,15 @@ class _CustomersPageState extends State<CustomersPage> {
 
   /// الاتصال السريع بالعميل عبر الهاتف
   Future<void> _callCustomer(FieldCustomerModel customer) async {
+    if (customer.phone.trim().isEmpty) {
+      if (mounted) {
+        _showInfoSnackBar(
+          'لا يوجد رقم هاتف مسجل للعميل "${customer.storeName}"',
+          icon: Icons.phone_disabled_rounded,
+        );
+      }
+      return;
+    }
     final uri = Uri(scheme: 'tel', path: customer.phone);
     try {
       final launched = await launchUrl(uri);
@@ -239,16 +400,105 @@ class _CustomersPageState extends State<CustomersPage> {
     }
   }
 
+  /// تأكيد وحذف العميل من جدول `customers` والكاش المحلي والقائمة الحالية
+  Future<void> _confirmAndDeleteCustomer(FieldCustomerModel customer) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Colors.red),
+                SizedBox(width: 8),
+                Text(
+                  'تأكيد حذف العميل',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+                ),
+              ],
+            ),
+            content: Text(
+              'هل أنت متأكد من حذف العميل "${customer.storeName}"؟ لا يمكن التراجع عن هذا الإجراء.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red.shade700,
+                ),
+                child: const Text('تأكيد الحذف'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      if (AppConstants.isSupabaseConfigured) {
+        final int? dbId = int.tryParse(customer.id);
+        if (dbId != null) {
+          await Supabase.instance.client
+              .from(AppConstants.tableCustomers)
+              .delete()
+              .eq('id', dbId);
+        } else if (!customer.id.startsWith('CUST-')) {
+          await Supabase.instance.client
+              .from(AppConstants.tableCustomers)
+              .delete()
+              .eq('id', customer.id);
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _customers = _customers
+              .where((c) => c.id != customer.id)
+              .toList();
+        });
+      }
+      await _persistCustomersLocally();
+
+      if (mounted) {
+        _showInfoSnackBar(
+          'تم حذف العميل "${customer.storeName}" بنجاح',
+          icon: Icons.delete_sweep_rounded,
+        );
+      }
+    } catch (error) {
+      debugPrint('Delete customer error: $error');
+      if (mounted) {
+        _showInfoSnackBar(
+          'فشل حذف العميل: ${_friendlyErrorMessage(error)}',
+          icon: Icons.error_outline_rounded,
+          isError: true,
+        );
+      }
+    }
+  }
+
   void _showInfoSnackBar(
     String message, {
     required IconData icon,
+    bool isError = false,
   }) {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
-          backgroundColor: AppConstants.deepNavyBlue,
+          backgroundColor:
+              isError ? Colors.red.shade700 : AppConstants.deepNavyBlue,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
           ),
@@ -256,7 +506,11 @@ class _CustomersPageState extends State<CustomersPage> {
             textDirection: TextDirection.rtl,
             child: Row(
               children: [
-                Icon(icon, color: AppConstants.royalGold, size: 20),
+                Icon(
+                  icon,
+                  color: isError ? Colors.white : AppConstants.royalGold,
+                  size: 20,
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
@@ -271,15 +525,19 @@ class _CustomersPageState extends State<CustomersPage> {
       );
   }
 
-  /// فتح نموذج إضافة عميل ميداني جديد مع حفظ محلي فوري وإضافة لطابور المزامنة
+  /// فتح نموذج إضافة عميل ميداني جديد مع حفظ مباشر في جدول `customers` بـ Supabase وتحديث القائمة فوراً
   Future<void> _openAddCustomerSheet() async {
     final formKey = GlobalKey<FormState>();
     final nameCtrl = TextEditingController();
-    final regionCtrl = TextEditingController(text: 'صنعاء - شارع حدة');
+    final regionCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
-    String selectedBranch = _approvedBranches.first;
-    String selectedChannel = _salesChannels[3]; // سوبرماركت وتجزئة
+    int? selectedBranchId = _resolveBranchId(widget.currentBranchId) ??
+        (_branchesById.isNotEmpty ? _branchesById.keys.first : 1);
+    int? selectedChannelId = _channelsById.containsKey(2)
+        ? 2
+        : (_channelsById.isNotEmpty ? _channelsById.keys.first : 2);
     bool isSaving = false;
+    String? saveError;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -293,43 +551,124 @@ class _CustomersPageState extends State<CustomersPage> {
         return StatefulBuilder(
           builder: (context, setSheetState) {
             final colorScheme = Theme.of(context).colorScheme;
+            final bool canSaveCustomer = nameCtrl.text.trim().isNotEmpty &&
+                selectedBranchId != null &&
+                !isSaving;
 
             Future<void> saveNewCustomer() async {
+              if (!canSaveCustomer) return;
               if (!formKey.currentState!.validate()) return;
 
-              setSheetState(() => isSaving = true);
-
-              final newCustomer = FieldCustomerModel(
-                id: 'CUST-${DateTime.now().millisecondsSinceEpoch}',
-                storeName: nameCtrl.text.trim(),
-                branchName: selectedBranch,
-                region: regionCtrl.text.trim(),
-                phone: phoneCtrl.text.trim(),
-                channel: selectedChannel,
-              );
-
-              setState(() {
-                _customers.insert(0, newCustomer);
+              setSheetState(() {
+                isSaving = true;
+                saveError = null;
               });
 
-              await _persistCustomersLocally();
-              final syncedOnline = await _offlineSync.enqueueOrSyncOperation(
-                table: AppConstants.tableCustomers,
-                action: 'insert',
-                payload: newCustomer.toJson(),
-              );
+              try {
+                final storeName = nameCtrl.text.trim();
+                final region = regionCtrl.text.trim();
+                final phone = phoneCtrl.text.trim();
+                final branchId = selectedBranchId!;
+                final channelId = selectedChannelId ?? 2;
+                final branchName = _branchesById[branchId] ??
+                    _defaultBranchesById[branchId] ??
+                    'فرع صنعاء';
+                final channelName = _channelsById[channelId] ??
+                    _defaultChannelsById[channelId] ??
+                    'سوبر ماركت';
 
-              if (sheetContext.mounted) {
-                Navigator.of(sheetContext).pop();
-              }
+                String? validRepUuid;
+                if (AppConstants.isSupabaseConfigured) {
+                  try {
+                    final authUserId =
+                        Supabase.instance.client.auth.currentUser?.id;
+                    if (_isValidUuid(authUserId)) {
+                      validRepUuid = authUserId;
+                    }
+                  } catch (_) {}
+                }
 
-              if (mounted) {
-                _showInfoSnackBar(
-                  syncedOnline
-                      ? 'تمت إضافة ومزامنة العميل "${newCustomer.storeName}" بنجاح'
-                      : 'تم حفظ العميل "${newCustomer.storeName}" محلياً وإضافته لطابور المزامنة',
-                  icon: Icons.person_add_alt_1_rounded,
-                );
+                final dbPayload = <String, dynamic>{
+                  'customer_name': storeName,
+                  'branch_id': branchId,
+                  'channel_id': channelId,
+                  if (region.isNotEmpty) 'governorate': region,
+                  if (validRepUuid != null) 'assigned_rep_id': validRepUuid,
+                };
+
+                Map<String, dynamic>? insertedRow;
+                if (AppConstants.isSupabaseConfigured) {
+                  insertedRow = await Supabase.instance.client
+                      .from(AppConstants.tableCustomers)
+                      .insert(dbPayload)
+                      .select(
+                        'id, customer_name, branch_id, channel_id, governorate, assigned_rep_id, created_at',
+                      )
+                      .maybeSingle();
+                }
+
+                final savedCustomer = insertedRow != null
+                    ? FieldCustomerModel.fromJson(
+                        <String, dynamic>{
+                          ...insertedRow,
+                          if (phone.isNotEmpty) 'phone': phone,
+                        },
+                        0,
+                        branchesById: _branchesById,
+                        channelsById: _channelsById,
+                      )
+                    : FieldCustomerModel(
+                        id: 'CUST-${DateTime.now().millisecondsSinceEpoch}',
+                        storeName: storeName,
+                        branchId: branchId,
+                        branchName: branchName,
+                        region: region,
+                        phone: phone,
+                        channelId: channelId,
+                        channel: channelName,
+                      );
+
+                if (mounted) {
+                  setState(() {
+                    _customers = <FieldCustomerModel>[
+                      savedCustomer,
+                      ..._customers.where((c) => c.id != savedCustomer.id),
+                    ];
+                  });
+                }
+
+                await _persistCustomersLocally();
+                await _loadCustomers(showLoader: false);
+
+                if (sheetContext.mounted) {
+                  Navigator.of(sheetContext).pop();
+                }
+
+                if (mounted) {
+                  _showInfoSnackBar(
+                    'تم حفظ واعتماد بيانات العميل "$storeName" بنجاح',
+                    icon: Icons.person_add_alt_1_rounded,
+                  );
+                }
+              } catch (error) {
+                debugPrint('Save customer error: $error');
+                final friendly = _friendlyErrorMessage(error);
+                if (sheetContext.mounted) {
+                  setSheetState(() {
+                    saveError = 'تعذر حفظ بيانات العميل: $friendly';
+                  });
+                }
+                if (mounted) {
+                  _showInfoSnackBar(
+                    'فشل حفظ بيانات العميل: $friendly',
+                    icon: Icons.error_outline_rounded,
+                    isError: true,
+                  );
+                }
+              } finally {
+                if (sheetContext.mounted) {
+                  setSheetState(() => isSaving = false);
+                }
               }
             }
 
@@ -394,6 +733,7 @@ class _CustomersPageState extends State<CustomersPage> {
                         const SizedBox(height: 18),
                         TextFormField(
                           controller: nameCtrl,
+                          onChanged: (_) => setSheetState(() {}),
                           decoration: InputDecoration(
                             labelText: 'اسم المحل / المنشأة التجارية',
                             hintText: 'مثال: سوبرماركت الجند الحديث',
@@ -407,8 +747,8 @@ class _CustomersPageState extends State<CustomersPage> {
                               : null,
                         ),
                         const SizedBox(height: 14),
-                        DropdownButtonFormField<String>(
-                          value: selectedBranch,
+                        DropdownButtonFormField<int>(
+                          value: selectedBranchId,
                           isExpanded: true,
                           decoration: InputDecoration(
                             labelText: 'الفرع التابع (branches)',
@@ -419,16 +759,16 @@ class _CustomersPageState extends State<CustomersPage> {
                               borderRadius: BorderRadius.circular(16),
                             ),
                           ),
-                          items: _approvedBranches.map((branch) {
-                            return DropdownMenuItem<String>(
-                              value: branch,
-                              child: Text(branch),
+                          items: _branchesById.entries.map((entry) {
+                            return DropdownMenuItem<int>(
+                              value: entry.key,
+                              child: Text(entry.value),
                             );
                           }).toList(),
+                          validator: (v) =>
+                              v == null ? 'يرجى اختيار الفرع' : null,
                           onChanged: (val) {
-                            if (val != null) {
-                              setSheetState(() => selectedBranch = val);
-                            }
+                            setSheetState(() => selectedBranchId = val);
                           },
                         ),
                         const SizedBox(height: 14),
@@ -442,14 +782,14 @@ class _CustomersPageState extends State<CustomersPage> {
                               borderRadius: BorderRadius.circular(16),
                             ),
                           ),
-                          validator: (v) => (v == null || v.trim().isEmpty)
-                              ? 'يرجى تحديد المنطقة أو العنوان'
-                              : null,
                         ),
                         const SizedBox(height: 14),
                         TextFormField(
                           controller: phoneCtrl,
                           keyboardType: TextInputType.phone,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
                           textDirection: TextDirection.ltr,
                           textAlign: TextAlign.right,
                           decoration: InputDecoration(
@@ -460,13 +800,10 @@ class _CustomersPageState extends State<CustomersPage> {
                               borderRadius: BorderRadius.circular(16),
                             ),
                           ),
-                          validator: (v) => (v == null || v.trim().length < 7)
-                              ? 'يرجى إدخال رقم هاتف صحيح'
-                              : null,
                         ),
                         const SizedBox(height: 14),
-                        DropdownButtonFormField<String>(
-                          value: selectedChannel,
+                        DropdownButtonFormField<int>(
+                          value: selectedChannelId,
                           isExpanded: true,
                           decoration: InputDecoration(
                             labelText: 'قناة التوزيع والبيع (channels)',
@@ -475,25 +812,54 @@ class _CustomersPageState extends State<CustomersPage> {
                               borderRadius: BorderRadius.circular(16),
                             ),
                           ),
-                          items: _salesChannels
-                              .where((c) => c != 'الكل')
-                              .map((channel) {
-                            return DropdownMenuItem<String>(
-                              value: channel,
-                              child: Text(channel),
+                          items: _channelsById.entries.map((entry) {
+                            return DropdownMenuItem<int>(
+                              value: entry.key,
+                              child: Text(entry.value),
                             );
                           }).toList(),
                           onChanged: (val) {
                             if (val != null) {
-                              setSheetState(() => selectedChannel = val);
+                              setSheetState(() => selectedChannelId = val);
                             }
                           },
                         ),
+                        if (saveError != null) ...[
+                          const SizedBox(height: 14),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.red.shade300),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.error_outline_rounded,
+                                  color: Colors.red.shade700,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    saveError!,
+                                    style: TextStyle(
+                                      color: Colors.red.shade900,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 22),
                         SizedBox(
                           height: 54,
                           child: FilledButton.icon(
-                            onPressed: isSaving ? null : saveNewCustomer,
+                            onPressed: canSaveCustomer ? saveNewCustomer : null,
                             style: FilledButton.styleFrom(
                               backgroundColor: AppConstants.deepNavyBlue,
                               shape: RoundedRectangleBorder(
@@ -760,6 +1126,17 @@ class _CustomersPageState extends State<CustomersPage> {
                                             ],
                                           ),
                                         ),
+                                        IconButton(
+                                          tooltip: 'حذف العميل',
+                                          onPressed: () =>
+                                              _confirmAndDeleteCustomer(
+                                            customer,
+                                          ),
+                                          icon: Icon(
+                                            Icons.delete_outline_rounded,
+                                            color: Colors.red.shade700,
+                                          ),
+                                        ),
                                       ],
                                     ),
                                     const SizedBox(height: 12),
@@ -773,7 +1150,9 @@ class _CustomersPageState extends State<CustomersPage> {
                                         const SizedBox(width: 6),
                                         Expanded(
                                           child: Text(
-                                            customer.region,
+                                            customer.region.isEmpty
+                                                ? 'غير محدد'
+                                                : customer.region,
                                             style: TextStyle(
                                               fontSize: 13,
                                               color:
@@ -793,7 +1172,9 @@ class _CustomersPageState extends State<CustomersPage> {
                                         ),
                                         const SizedBox(width: 6),
                                         Text(
-                                          customer.phone,
+                                          customer.phone.isEmpty
+                                              ? 'غير مسجل'
+                                              : customer.phone,
                                           textDirection: TextDirection.ltr,
                                           style: const TextStyle(
                                             fontSize: 13.5,

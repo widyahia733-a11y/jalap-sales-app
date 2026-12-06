@@ -118,27 +118,62 @@ class FieldOrderModel {
     this.summaryItems = const [],
   });
 
-  factory FieldOrderModel.fromJson(Map<String, dynamic> json, int index) {
+  factory FieldOrderModel.fromJson(
+    Map<String, dynamic> json,
+    int index, {
+    Map<int, String>? customersById,
+    Map<String, String>? branchByRepId,
+    String? fallbackBranch,
+  }) {
+    final int qty = _parseInt(json['order_qty'] ?? json['items_count'], 0);
+    final AlRabieProduct? product =
+        AlRabieCatalog.findBySkuOrId(json['product_id']?.toString());
     final rawSummary = json['summary_items'];
-    final List<String> parsedSummary = rawSummary is List
+    final List<String> parsedSummary = (rawSummary is List &&
+            rawSummary.isNotEmpty)
         ? rawSummary.map((e) => e.toString()).toList()
-        : const <String>[];
+        : (product != null && qty > 0
+            ? <String>['[${product.code}] ${product.name} ($qty كرتون)']
+            : const <String>[]);
+
+    final int? custId = int.tryParse(json['customer_id']?.toString() ?? '');
+    final String? repId = json['rep_id']?.toString();
+    final String resolvedCustomer = (json['customer_name'] ??
+            json['customer'] ??
+            (custId != null && customersById != null
+                ? customersById[custId]
+                : null) ??
+            'عميل عام (بدون تحديد)')
+        .toString();
+    final String resolvedBranch = (json['branch_name'] ??
+            json['branch'] ??
+            (repId != null && branchByRepId != null
+                ? branchByRepId[repId]
+                : null) ??
+            fallbackBranch ??
+            'فرع صنعاء')
+        .toString();
+    final double resolvedTotal =
+        (json['total_amount'] ?? json['total']) != null
+            ? _parseDouble(json['total_amount'] ?? json['total'], 0.0)
+            : (product != null ? product.cartonPrice * qty : 0.0);
 
     return FieldOrderModel(
       id: json['id']?.toString() ?? 'ORD-${1000 + index}',
       orderNumber: (json['order_number'] ??
               json['code'] ??
-              'INV-${202600 + index + 1}')
+              (json['id'] != null
+                  ? 'INV-${json['id']}'
+                  : 'INV-${202600 + index + 1}'))
           .toString(),
-      customerName:
-          (json['customer_name'] ?? json['customer'] ?? 'عميل جلب الميداني')
-              .toString(),
-      branchName: (json['branch_name'] ?? json['branch'] ?? 'الفرع الرئيسي - صنعاء')
-          .toString(),
+      customerName: resolvedCustomer,
+      branchName: resolvedBranch,
       status: OrderStatusExtension.fromString(json['status']?.toString()),
-      itemsCount: _parseInt(json['items_count'], 4),
-      totalAmount: _parseDouble(json['total_amount'] ?? json['total'], 125000.0),
-      createdAt: DateTime.tryParse(json['created_at']?.toString() ?? '') ??
+      itemsCount: qty,
+      totalAmount: resolvedTotal,
+      createdAt: DateTime.tryParse(
+            (json['order_date'] ?? json['created_at'])?.toString() ?? '',
+          ) ??
           DateTime.now(),
       summaryItems: parsedSummary,
     );
@@ -192,10 +227,70 @@ class _OrdersPageState extends State<OrdersPage> {
   final OfflineSyncService _offlineSync = OfflineSyncService.instance;
 
   List<FieldOrderModel> _orders = [];
+  List<String> _availableCustomers = <String>[];
   OrderStatus? _selectedFilter;
   bool _isLoading = false;
 
-  static const List<String> _availableCustomers = <String>[];
+  bool _isValidUuid(String? value) {
+    if (value == null || value.trim().isEmpty) return false;
+    return RegExp(
+      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+    ).hasMatch(value.trim());
+  }
+
+  String _friendlyErrorMessage(Object error) {
+    if (error is PostgrestException) {
+      if (error.message.trim().isNotEmpty) {
+        return error.message;
+      }
+    }
+    final raw = error.toString();
+    if (raw.contains('SocketException') ||
+        raw.contains('Failed host lookup') ||
+        raw.contains('ClientException')) {
+      return 'تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت';
+    }
+    return raw.length > 120 ? '${raw.substring(0, 120)}...' : raw;
+  }
+
+  void _showOrderSnackBar(
+    String message, {
+    required IconData icon,
+    bool isError = false,
+  }) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor:
+              isError ? Colors.red.shade700 : AppConstants.deepNavyBlue,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          content: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Row(
+              children: [
+                Icon(
+                  icon,
+                  color: isError ? Colors.white : AppConstants.royalGold,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    message,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+  }
 
   @override
   void initState() {
@@ -203,8 +298,10 @@ class _OrdersPageState extends State<OrdersPage> {
     _loadOrders();
   }
 
-  Future<void> _loadOrders() async {
-    setState(() => _isLoading = true);
+  Future<void> _loadOrders({bool showLoader = true}) async {
+    if (showLoader && mounted) {
+      setState(() => _isLoading = true);
+    }
 
     // 1. قراءة الطلبات المخزنة محلياً (Offline Cache)
     final cachedOrdersJson = _offlineSync.getCachedOrders();
@@ -213,24 +310,86 @@ class _OrdersPageState extends State<OrdersPage> {
         cachedOrdersJson.length,
         (i) => FieldOrderModel.fromJson(cachedOrdersJson[i], i),
       );
-    } else {
+    } else if (_orders.isEmpty) {
       _orders = _defaultFieldOrders();
       await _persistOrdersLocally();
     }
 
     // 2. محاولة التحديث من Supabase إذا كان متصلاً
     if (AppConstants.isSupabaseConfigured) {
+      final supabase = Supabase.instance.client;
+      final Map<int, String> customersById = <int, String>{};
+      final Map<int, String> branchesById = <int, String>{};
+      final Map<String, String> branchByRepId = <String, String>{};
+
       try {
-        final rows = await Supabase.instance.client
-            .from(AppConstants.tableOrders)
-            .select()
+        final custRows = await supabase
+            .from(AppConstants.tableCustomers)
+            .select('id, customer_name')
             .order('created_at', ascending: false)
+            .limit(100);
+        final List<String> names = <String>[];
+        for (final row in custRows) {
+          final cId = int.tryParse(row['id']?.toString() ?? '');
+          final cName = row['customer_name']?.toString().trim() ?? '';
+          if (cId != null && cName.isNotEmpty) {
+            customersById[cId] = cName;
+          }
+          if (cName.isNotEmpty && !names.contains(cName)) {
+            names.add(cName);
+          }
+        }
+        _availableCustomers = names;
+      } catch (error) {
+        debugPrint('Orders customers lookup info: $error');
+      }
+
+      try {
+        final branchRows = await supabase
+            .from(AppConstants.tableBranches)
+            .select('id, branch_name');
+        for (final row in branchRows) {
+          final bId = int.tryParse(row['id']?.toString() ?? '');
+          final bName = row['branch_name']?.toString().trim() ?? '';
+          if (bId != null && bName.isNotEmpty) {
+            branchesById[bId] = bName;
+          }
+        }
+        final userRows = await supabase
+            .from(AppConstants.tableUsersProfiles)
+            .select('id, branch_id');
+        for (final row in userRows) {
+          final uId = row['id']?.toString() ?? '';
+          final bId = int.tryParse(row['branch_id']?.toString() ?? '');
+          if (uId.isNotEmpty && bId != null && branchesById.containsKey(bId)) {
+            branchByRepId[uId] = branchesById[bId]!;
+          }
+        }
+      } catch (error) {
+        debugPrint('Orders branch lookup info: $error');
+      }
+
+      try {
+        final rows = await supabase
+            .from(AppConstants.tableOrders)
+            .select(
+              'id, customer_id, rep_id, product_id, order_qty, status, order_date',
+            )
+            .order('order_date', ascending: false)
             .limit(30);
 
         if (rows.isNotEmpty) {
           final loaded = <FieldOrderModel>[];
           for (int i = 0; i < rows.length; i++) {
-            loaded.add(FieldOrderModel.fromJson(rows[i], i));
+            loaded.add(
+              FieldOrderModel.fromJson(
+                rows[i],
+                i,
+                customersById: customersById,
+                branchByRepId: branchByRepId,
+                fallbackBranch: widget.currentBranchId,
+              ),
+            );
           }
           if (loaded.isNotEmpty) {
             _orders = loaded;
@@ -252,7 +411,7 @@ class _OrdersPageState extends State<OrdersPage> {
   }
 
   List<FieldOrderModel> _defaultFieldOrders() {
-    return const <FieldOrderModel>[];
+    return <FieldOrderModel>[];
   }
 
   List<FieldOrderModel> get _filteredOrders {
@@ -324,6 +483,7 @@ class _OrdersPageState extends State<OrdersPage> {
     );
 
     bool isSubmitting = false;
+    String? submitError;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -346,129 +506,162 @@ class _OrdersPageState extends State<OrdersPage> {
               0.0,
               (sum, item) => sum + item.lineTotal,
             );
+            final bool canSubmit = !isSubmitting && totalCartons > 0;
 
             Future<void> submitOrder() async {
+              if (isSubmitting) return;
               if (totalCartons <= 0) {
-                ScaffoldMessenger.of(this.context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    const SnackBar(
-                      behavior: SnackBarBehavior.floating,
-                      content: Directionality(
-                        textDirection: TextDirection.rtl,
-                        child: Text('يرجى تحديد كمية صنف واحد على الأقل.'),
-                      ),
-                    ),
-                  );
+                _showOrderSnackBar(
+                  'يرجى تحديد كمية صنف واحد على الأقل.',
+                  icon: Icons.warning_amber_rounded,
+                  isError: true,
+                );
                 return;
               }
 
-              setSheetState(() => isSubmitting = true);
-
-              final newOrderNum = 'INV-${202682 + _orders.length}';
-              final selectedSummaries = catalogLines
-                  .where((l) => l.quantity > 0)
-                  .map((l) => '[${l.code}] ${l.productName} (${l.quantity} كرتون)')
-                  .toList();
-              final effectiveCustomer = customerController.text.trim().isEmpty
-                  ? 'عميل عام (بدون تحديد)'
-                  : customerController.text.trim();
-
-              final newOrder = FieldOrderModel(
-                id: 'ORD-${DateTime.now().millisecondsSinceEpoch}',
-                orderNumber: newOrderNum,
-                customerName: effectiveCustomer,
-                branchName: widget.currentBranchId ?? 'الفرع الرئيسي - صنعاء',
-                status: OrderStatus.pending,
-                itemsCount: totalCartons,
-                totalAmount: grandTotal,
-                createdAt: DateTime.now(),
-                summaryItems: selectedSummaries,
-              );
-
-              setState(() {
-                _orders.insert(0, newOrder);
+              setSheetState(() {
+                isSubmitting = true;
+                submitError = null;
               });
 
-              await _persistOrdersLocally();
-              final int? resolvedCustId =
-                  await _offlineSync.resolveOrCreateCustomerForBranch(
-                customerName: customerController.text,
-                branchName: newOrder.branchName,
-                repId: widget.currentUserId,
-              );
+              try {
+                final now = DateTime.now();
+                final newOrderNum = 'INV-${202682 + _orders.length}';
+                final selectedLines =
+                    catalogLines.where((l) => l.quantity > 0).toList();
+                final selectedSummaries = selectedLines
+                    .map((l) =>
+                        '[${l.code}] ${l.productName} (${l.quantity} كرتون)')
+                    .toList();
+                final rawCustomer = customerController.text.trim();
+                final effectiveCustomer = rawCustomer.isEmpty
+                    ? 'عميل عام (بدون تحديد)'
+                    : rawCustomer;
+                final branchName = widget.currentBranchId ?? 'فرع صنعاء';
 
-              bool syncedOnline = false;
-              for (final line in catalogLines.where((l) => l.quantity > 0)) {
-                await _offlineSync.appendReportRecord(<String, dynamic>{
-                  'record_type': 'order',
-                  'reference_no': newOrder.orderNumber,
-                  'rep_id': widget.currentUserId ?? '',
-                  'rep_name': 'إدارة المبيعات / المشرف',
-                  'rep_username': 'admin_master',
-                  'branch_name': newOrder.branchName,
-                  'customer_name': newOrder.customerName,
-                  'product_id': AlRabieCatalog.databaseIdForProduct(line.code),
-                  'sku': line.code,
-                  'product_name': line.productName,
-                  'category': line.category,
-                  'image_asset': line.imageAsset,
-                  'carton_qty': line.quantity,
-                  'pack_qty': 0,
-                  'created_at': newOrder.createdAt.toIso8601String(),
-                });
+                String? validRepUuid;
+                if (_isValidUuid(widget.currentUserId)) {
+                  validRepUuid = widget.currentUserId!.trim();
+                } else if (AppConstants.isSupabaseConfigured) {
+                  try {
+                    final authId =
+                        Supabase.instance.client.auth.currentUser?.id;
+                    if (_isValidUuid(authId)) {
+                      validRepUuid = authId;
+                    }
+                  } catch (_) {}
+                }
 
-                syncedOnline = await _offlineSync.enqueueOrSyncOperation(
-                  table: AppConstants.tableOrders,
-                  action: 'insert',
-                  payload: {
-                    if (resolvedCustId != null) 'customer_id': resolvedCustId,
-                    'product_id': line.code,
-                    'order_qty': line.quantity,
-                    'status': newOrder.status.dbValue,
-                    if (widget.currentUserId != null)
-                      'rep_id': widget.currentUserId,
-                    'order_date': newOrder.createdAt.toIso8601String(),
-                  },
-                );
-              }
-
-              await AuditLogService.instance.logAction(
-                userId: widget.currentUserId ?? 'admin_master',
-                userName: 'إدارة المبيعات / المشرف',
-                userRole: 'admin',
-                branchName: newOrder.branchName,
-                actionType: 'create_order',
-                targetEntity: newOrder.orderNumber,
-                details:
-                    'إنشاء طلب بضاعة (${newOrder.itemsCount} كرتون) - العميل: ${newOrder.customerName}',
-              );
-
-              if (sheetContext.mounted) {
-                Navigator.of(sheetContext).pop();
-              }
-
-              if (mounted) {
-                ScaffoldMessenger.of(this.context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(
-                      behavior: SnackBarBehavior.floating,
-                      backgroundColor: AppConstants.deepNavyBlue,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      content: Directionality(
-                        textDirection: TextDirection.rtl,
-                        child: Text(
-                          syncedOnline
-                              ? 'تم اعتماد ومزامنة الطلب ($newOrderNum) بنجاح ($totalCartons كرتون)'
-                              : 'تم اعتماد الطلب ($newOrderNum) محلياً وحفظه في طابور المزامنة ($totalCartons كرتون)',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                    ),
+                int? resolvedCustId;
+                if (rawCustomer.isNotEmpty) {
+                  resolvedCustId =
+                      await _offlineSync.resolveOrCreateCustomerForBranch(
+                    customerName: rawCustomer,
+                    branchName: branchName,
+                    repId: validRepUuid,
                   );
+                }
+
+                final List<Map<String, dynamic>> orderPayloads =
+                    selectedLines.map((line) {
+                  return <String, dynamic>{
+                    if (resolvedCustId != null) 'customer_id': resolvedCustId,
+                    if (validRepUuid != null) 'rep_id': validRepUuid,
+                    'product_id': AlRabieCatalog.databaseIdForProduct(line.code),
+                    'order_qty': line.quantity,
+                    'status': OrderStatus.pending.dbValue,
+                    'order_date': now.toIso8601String(),
+                  };
+                }).toList();
+
+                if (AppConstants.isSupabaseConfigured) {
+                  await Supabase.instance.client
+                      .from(AppConstants.tableOrders)
+                      .insert(orderPayloads);
+                }
+
+                final newOrder = FieldOrderModel(
+                  id: 'ORD-${now.millisecondsSinceEpoch}',
+                  orderNumber: newOrderNum,
+                  customerName: effectiveCustomer,
+                  branchName: branchName,
+                  status: OrderStatus.pending,
+                  itemsCount: totalCartons,
+                  totalAmount: grandTotal,
+                  createdAt: now,
+                  summaryItems: selectedSummaries,
+                );
+
+                if (mounted) {
+                  setState(() {
+                    _orders = <FieldOrderModel>[newOrder, ..._orders];
+                  });
+                }
+
+                await _persistOrdersLocally();
+
+                for (final line in selectedLines) {
+                  await _offlineSync.appendReportRecord(<String, dynamic>{
+                    'record_type': 'order',
+                    'reference_no': newOrder.orderNumber,
+                    'rep_id': widget.currentUserId ?? '',
+                    'rep_name': 'إدارة المبيعات / المشرف',
+                    'rep_username': 'admin_master',
+                    'branch_name': newOrder.branchName,
+                    'customer_name': newOrder.customerName,
+                    'product_id': AlRabieCatalog.databaseIdForProduct(line.code),
+                    'sku': line.code,
+                    'product_name': line.productName,
+                    'category': line.category,
+                    'image_asset': line.imageAsset,
+                    'carton_qty': line.quantity,
+                    'pack_qty': 0,
+                    'created_at': newOrder.createdAt.toIso8601String(),
+                  });
+                }
+
+                await AuditLogService.instance.logAction(
+                  userId: widget.currentUserId ?? 'admin_master',
+                  userName: 'إدارة المبيعات / المشرف',
+                  userRole: 'admin',
+                  branchName: newOrder.branchName,
+                  actionType: 'create_order',
+                  targetEntity: newOrder.orderNumber,
+                  details:
+                      'إنشاء طلب بضاعة (${newOrder.itemsCount} كرتون) - العميل: ${newOrder.customerName}',
+                );
+
+                await _loadOrders(showLoader: false);
+
+                if (sheetContext.mounted) {
+                  Navigator.of(sheetContext).pop();
+                }
+
+                if (mounted) {
+                  _showOrderSnackBar(
+                    'تم اعتماد وإصدار الفاتورة ($newOrderNum) بنجاح ($totalCartons كرتون)',
+                    icon: Icons.verified_rounded,
+                  );
+                }
+              } catch (error) {
+                debugPrint('Submit order error: $error');
+                final friendly = _friendlyErrorMessage(error);
+                if (sheetContext.mounted) {
+                  setSheetState(() {
+                    submitError = 'تعذر اعتماد وإصدار الفاتورة: $friendly';
+                  });
+                }
+                if (mounted) {
+                  _showOrderSnackBar(
+                    'فشل اعتماد وإصدار الفاتورة: $friendly',
+                    icon: Icons.error_outline_rounded,
+                    isError: true,
+                  );
+                }
+              } finally {
+                if (sheetContext.mounted) {
+                  setSheetState(() => isSubmitting = false);
+                }
               }
             }
 
@@ -666,11 +859,42 @@ class _OrdersPageState extends State<OrdersPage> {
                         ],
                       ),
                     ),
+                    if (submitError != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.red.shade300),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline_rounded,
+                              color: Colors.red.shade700,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                submitError!,
+                                style: TextStyle(
+                                  color: Colors.red.shade900,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     SizedBox(
                       height: 54,
                       child: FilledButton.icon(
-                        onPressed: isSubmitting ? null : submitOrder,
+                        onPressed: canSubmit ? submitOrder : null,
                         style: FilledButton.styleFrom(
                           backgroundColor: AppConstants.deepNavyBlue,
                           shape: RoundedRectangleBorder(
@@ -717,9 +941,6 @@ class _OrdersPageState extends State<OrdersPage> {
         _orders.where((o) => o.status == OrderStatus.pending).length;
     final int completedCount =
         _orders.where((o) => o.status == OrderStatus.completed).length;
-    final double totalRevenue = _orders
-        .where((o) => o.status != OrderStatus.cancelled)
-        .fold<double>(0.0, (sum, o) => sum + o.totalAmount);
 
     final displayedOrders = _filteredOrders;
 
