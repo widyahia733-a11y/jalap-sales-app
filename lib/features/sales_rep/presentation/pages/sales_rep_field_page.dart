@@ -4,6 +4,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/audit_log_service.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 import '../../../../core/widgets/quantity_calculator_sheet.dart';
@@ -37,6 +38,11 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
 
   /// قائمة عملاء فرع المندوب الفعليين المسجلين في قاعدة البيانات (تبدأ فارغة دون أي بيانات وهمية)
   List<String> _branchCustomers = <String>[];
+
+  /// المخازن المعتمدة المرتبطة بالفروع (`WAREHOUSE_DETAILS`)
+  List<OnyxWarehouseModel> _warehouses =
+      List<OnyxWarehouseModel>.from(OnyxWarehouseModel.defaultWarehouses);
+  String _selectedWarehouseCode = 'WH-01';
 
   /// القائمة الرسمية الكاملة لأصناف الربيع المستخرجة مباشرة من `AlRabieCatalog.items` (62 صنفاً)
   final List<AlRabieProduct> _catalogProducts =
@@ -74,6 +80,12 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
   @override
   void initState() {
     super.initState();
+    _selectedWarehouseCode = OnyxWarehouseModel.resolveDefaultWarehouse(
+      wCode: widget.userProfile.effectiveWCode,
+      branchNumber: widget.userProfile.branchNumber,
+      branchName: widget.userProfile.branchId,
+      warehouses: _warehouses,
+    ).wCode;
     // 1. تحميل فوري ومضمون (Local-First) لجميع الأصناف الـ 62 من AlRabieCatalog.items بكميات افتراضية (0)
     for (final item in _catalogProducts) {
       _auditCartons[item.id] = 0;
@@ -91,6 +103,17 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
 
   Future<void> _mergeStockQuantitiesBySku() async {
     try {
+      // جلب المخازن المعتمدة (WAREHOUSE_DETAILS) وعملاء فرع المندوب الفعليين
+      final warehouses = await _offlineSync.fetchOnyxWarehouses();
+      if (mounted && warehouses.isNotEmpty) {
+        setState(() {
+          _warehouses = warehouses;
+          if (!_warehouses.any((w) => w.wCode == _selectedWarehouseCode)) {
+            _selectedWarehouseCode = _warehouses.first.wCode;
+          }
+        });
+      }
+
       // جلب عملاء فرع المندوب الفعليين من Supabase (مع إعطاء الأولوية لفرع المندوب)
       final branchCusts = await _offlineSync.fetchBranchPrioritizedCustomers(
         branchNumber: widget.userProfile.branchNumber,
@@ -312,6 +335,13 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         _branchCustomers.insert(0, _customerController.text.trim());
       }
 
+      final selectedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+        wCode: _selectedWarehouseCode,
+        branchNumber: widget.userProfile.branchNumber,
+        branchName: widget.userProfile.branchId,
+        warehouses: _warehouses,
+      );
+
       for (final product in _catalogProducts) {
         final cartons = _auditCartons[product.id] ?? 0;
         final packs = _auditPacks[product.id] ?? 0;
@@ -327,8 +357,12 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
             'pack_count': packs,
             'damaged_qty': 0,
             'returned_qty': 0,
+            'w_code': selectedWh.wCode,
+            'w_name': selectedWh.wName,
+            'W_CODE': selectedWh.wCode,
+            'W_NAME': selectedWh.wName,
             'notes':
-                'جرد ميداني مرسل للمشرف ($batchRef) - التاجر: $_effectiveMerchantName - [${product.code}] ${product.name}',
+                'جرد ميداني مرسل للمشرف ($batchRef) - المخزن: ${selectedWh.wCode} - التاجر: $_effectiveMerchantName - [${product.code}] ${product.name}',
             'audited_at': now.toIso8601String(),
           };
           localAuditCache[product.id] = entryMap;
@@ -349,6 +383,10 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
             'image_asset': product.imageAsset,
             'carton_qty': cartons,
             'pack_qty': packs,
+            'w_code': selectedWh.wCode,
+            'w_name': selectedWh.wName,
+            'W_CODE': selectedWh.wCode,
+            'W_NAME': selectedWh.wName,
             'created_at': now.toIso8601String(),
           });
 
@@ -378,7 +416,7 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         actionType: 'submit_inventory_audit',
         targetEntity: batchRef,
         details:
-            'إرسال جرد مخزون للمشرف ($_auditedItemsCount أصناف • $_totalAuditCartons كرتون) - العميل: $_effectiveMerchantName',
+            'إرسال جرد مخزون للمشرف ($_auditedItemsCount أصناف • $_totalAuditCartons كرتون) - المخزن: ${selectedWh.wCode} - العميل: $_effectiveMerchantName',
       );
 
       await _offlineSync.cacheInventoryAudits(localAuditCache);
@@ -473,6 +511,12 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
       }
 
       // تحديث الكاش المحلي للطلبات
+      final selectedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+        wCode: _selectedWarehouseCode,
+        branchNumber: widget.userProfile.branchNumber,
+        branchName: branchName,
+        warehouses: _warehouses,
+      );
       final merchantLabel = _effectiveMerchantName;
       final cachedOrders = _offlineSync.getCachedOrders();
       final newOrderJson = <String, dynamic>{
@@ -485,6 +529,8 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         'total_amount': totalAmount,
         'created_at': now.toIso8601String(),
         'summary_items': summaryItems,
+        'W_CODE': selectedWh.wCode,
+        'W_NAME': selectedWh.wName,
       };
       cachedOrders.insert(0, newOrderJson);
       await _offlineSync.cacheOrders(cachedOrders);
@@ -521,6 +567,10 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
             'image_asset': p.imageAsset,
             'carton_qty': qty,
             'pack_qty': 0,
+            'w_code': selectedWh.wCode,
+            'w_name': selectedWh.wName,
+            'W_CODE': selectedWh.wCode,
+            'W_NAME': selectedWh.wName,
             'created_at': now.toIso8601String(),
           });
 
@@ -550,7 +600,7 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         actionType: 'create_order',
         targetEntity: orderNumber,
         details:
-            'إنشاء طلب بضاعة للفرع ($_orderedDistinctProductsCount أصناف • $totalCartons كرتون) - العميل: $merchantLabel',
+            'إنشاء طلب بضاعة للفرع ($_orderedDistinctProductsCount أصناف • $totalCartons كرتون) - المخزن: ${selectedWh.wCode} - العميل: $merchantLabel',
       );
 
       if (mounted) {
@@ -753,6 +803,57 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
                       hintText:
                           'اكتب اسم العميل يدوياً لربطه بـ ${widget.userProfile.branchId ?? "الفرع"}...',
                       onChanged: (_) => setState(() {}),
+                    ),
+                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String>(
+                      value: _warehouses
+                              .any((w) => w.wCode == _selectedWarehouseCode)
+                          ? _selectedWarehouseCode
+                          : (_warehouses.isNotEmpty
+                              ? _warehouses.first.wCode
+                              : null),
+                      isExpanded: true,
+                      decoration: InputDecoration(
+                        labelText: 'المخزن المرتبط (W_CODE / W_NAME)',
+                        prefixIcon: const Icon(
+                          Icons.warehouse_outlined,
+                          color: AppConstants.deepNavyBlue,
+                          size: 20,
+                        ),
+                        filled: true,
+                        fillColor: AppConstants.cleanLightGrey,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                      ),
+                      items: _warehouses.map((wh) {
+                        return DropdownMenuItem<String>(
+                          value: wh.wCode,
+                          child: Text(
+                            wh.displayLabel,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                              color: AppConstants.deepNavyBlue,
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (val) {
+                        if (val != null) {
+                          setState(() => _selectedWarehouseCode = val);
+                        }
+                      },
                     ),
                     const SizedBox(height: 8),
 
@@ -1050,6 +1151,15 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
                               color: AppConstants.deepNavyBlue,
                             ),
                           ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${product.itmUnt} (${product.pSize} × ${product.itemSize}) • ${product.gCode}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.black54,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -1191,6 +1301,15 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
                           fontWeight: FontWeight.w800,
                           fontSize: 13.5,
                           color: AppConstants.deepNavyBlue,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${product.itmUnt} (${product.pSize} × ${product.itemSize}) • ${product.gCode}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.black54,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],

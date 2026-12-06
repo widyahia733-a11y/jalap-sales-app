@@ -4,9 +4,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 
 /// نموذج بيانات العميل المرتبط بجدول `customers` و `channels` و `branches`
+/// ومتوافق مع حقول جدول `CUSTOMER` في نظام أونكس (`C_CODE`, `C_A_NAME`, `C_MOBILE`, `C_PHONE`, `REP_CODE`, `C_GROUP_CODE`).
 class FieldCustomerModel {
   final String id;
   final String storeName;
@@ -19,6 +21,10 @@ class FieldCustomerModel {
   final double latitude;
   final double longitude;
   final bool isActive;
+  final String cCode;
+  final String cPhone;
+  final String repCode;
+  final String cGroupCode;
 
   const FieldCustomerModel({
     required this.id,
@@ -32,7 +38,25 @@ class FieldCustomerModel {
     this.latitude = 15.3694,
     this.longitude = 44.1910,
     this.isActive = true,
+    this.cCode = '',
+    this.cPhone = '',
+    this.repCode = '',
+    this.cGroupCode = '',
   });
+
+  /// اسم العميل المرجعي (`C_A_NAME`)
+  String get cAName => storeName;
+
+  /// رقم الجوال المرجعي (`C_MOBILE`)
+  String get cMobile => phone;
+
+  /// رمز العميل المعتمد (`C_CODE`)
+  String get effectiveCCode => cCode.trim().isNotEmpty ? cCode.trim() : id;
+
+  /// مجموعة العميل المعتمدة (`C_GROUP_CODE`)
+  String get effectiveCGroupCode => cGroupCode.trim().isNotEmpty
+      ? cGroupCode.trim()
+      : OnyxCustomerGroups.defaultGroupCodeForChannelId(channelId);
 
   factory FieldCustomerModel.fromJson(
     Map<String, dynamic> json,
@@ -53,10 +77,18 @@ class FieldCustomerModel {
             ? channelsById[parsedChannelId]
             : null) ??
         (json['channel'] ?? json['channel_name'] ?? 'سوبر ماركت').toString();
+    final String parsedId = json['id']?.toString() ?? 'CUST-${100 + index}';
+    final String parsedGroup = (json['C_GROUP_CODE'] ??
+            json['c_group_code'] ??
+            OnyxCustomerGroups.defaultGroupCodeForChannelId(parsedChannelId))
+        .toString()
+        .trim();
 
     return FieldCustomerModel(
-      id: json['id']?.toString() ?? 'CUST-${100 + index}',
+      id: parsedId,
       storeName: (json['customer_name'] ??
+              json['C_A_NAME'] ??
+              json['c_a_name'] ??
               json['name'] ??
               json['store_name'] ??
               'عميل جلب ${index + 1}')
@@ -65,13 +97,38 @@ class FieldCustomerModel {
       branchName: resolvedBranchName,
       region: (json['governorate'] ?? json['region'] ?? json['address'] ?? '')
           .toString(),
-      phone: (json['phone'] ?? json['mobile'] ?? '').toString(),
+      phone: (json['C_MOBILE'] ??
+              json['c_mobile'] ??
+              json['phone'] ??
+              json['mobile'] ??
+              '')
+          .toString(),
       channelId: parsedChannelId,
       channel: resolvedChannelName,
       latitude: _toDouble(json['latitude'] ?? json['lat'], 15.3694),
       longitude: _toDouble(json['longitude'] ?? json['lng'], 44.1910),
       isActive: json['is_active'] != false,
+      cCode: (json['C_CODE'] ?? json['c_code'] ?? '').toString().trim(),
+      cPhone: (json['C_PHONE'] ?? json['c_phone'] ?? '').toString().trim(),
+      repCode: (json['REP_CODE'] ??
+              json['rep_code'] ??
+              json['assigned_rep_id'] ??
+              '')
+          .toString()
+          .trim(),
+      cGroupCode: parsedGroup,
     );
+  }
+
+  Map<String, dynamic> toOnyxJson() {
+    return {
+      'C_CODE': effectiveCCode,
+      'C_A_NAME': cAName,
+      'C_MOBILE': cMobile,
+      'C_PHONE': cPhone,
+      'REP_CODE': repCode,
+      'C_GROUP_CODE': effectiveCGroupCode,
+    };
   }
 
   Map<String, dynamic> toJson() {
@@ -87,6 +144,12 @@ class FieldCustomerModel {
       'latitude': latitude,
       'longitude': longitude,
       'is_active': isActive,
+      'C_CODE': cCode,
+      'C_A_NAME': storeName,
+      'C_MOBILE': phone,
+      'C_PHONE': cPhone,
+      'REP_CODE': repCode,
+      'C_GROUP_CODE': effectiveCGroupCode,
     };
   }
 
@@ -266,6 +329,8 @@ class _CustomersPageState extends State<CustomersPage> {
 
       try {
         final Map<String, String> localPhonesById = <String, String>{};
+        final Map<String, Map<String, dynamic>> onyxMetaByKey =
+            _offlineSync.getCustomerOnyxMetadataMap();
         for (final c in _customers) {
           if (c.phone.trim().isNotEmpty) {
             localPhonesById[c.id] = c.phone.trim();
@@ -273,7 +338,11 @@ class _CustomersPageState extends State<CustomersPage> {
         }
         for (final cached in cachedCustomersJson) {
           final cId = cached['id']?.toString() ?? '';
-          final cPhone = (cached['phone'] ?? cached['mobile'])?.toString().trim() ?? '';
+          final cPhone =
+              (cached['phone'] ?? cached['C_MOBILE'] ?? cached['mobile'])
+                      ?.toString()
+                      .trim() ??
+                  '';
           if (cId.isNotEmpty && cPhone.isNotEmpty) {
             localPhonesById.putIfAbsent(cId, () => cPhone);
           }
@@ -292,7 +361,14 @@ class _CustomersPageState extends State<CustomersPage> {
           for (int i = 0; i < rows.length; i++) {
             final rowMap = Map<String, dynamic>.from(rows[i]);
             final rowId = rowMap['id']?.toString() ?? '';
-            if (rowId.isNotEmpty && localPhonesById.containsKey(rowId)) {
+            final rowName = rowMap['customer_name']?.toString().trim() ?? '';
+            final meta = onyxMetaByKey[rowId] ?? onyxMetaByKey[rowName];
+            if (meta != null) {
+              rowMap.addAll(meta);
+            }
+            if (rowId.isNotEmpty &&
+                (rowMap['C_MOBILE']?.toString().trim().isEmpty ?? true) &&
+                localPhonesById.containsKey(rowId)) {
               rowMap['phone'] = localPhonesById[rowId];
             }
             fetched.add(
@@ -525,19 +601,52 @@ class _CustomersPageState extends State<CustomersPage> {
       );
   }
 
-  /// فتح نموذج إضافة عميل ميداني جديد مع حفظ مباشر في جدول `customers` بـ Supabase وتحديث القائمة فوراً
-  Future<void> _openAddCustomerSheet() async {
+  /// فتح نموذج إضافة أو تعديل عميل ميداني مع الحفظ المباشر في `customers` ومواءمة حقول أونكس (`CUSTOMER`)
+  Future<void> _openAddCustomerSheet({
+    FieldCustomerModel? existingCustomer,
+  }) async {
+    final bool isEditing = existingCustomer != null;
     final formKey = GlobalKey<FormState>();
-    final nameCtrl = TextEditingController();
-    final regionCtrl = TextEditingController();
-    final phoneCtrl = TextEditingController();
-    int? selectedBranchId = _resolveBranchId(widget.currentBranchId) ??
+    final nameCtrl = TextEditingController(
+      text: existingCustomer?.storeName ?? '',
+    );
+    final regionCtrl = TextEditingController(
+      text: existingCustomer?.region ?? '',
+    );
+    final phoneCtrl = TextEditingController(
+      text: existingCustomer?.phone ?? '',
+    );
+    final cPhoneCtrl = TextEditingController(
+      text: existingCustomer?.cPhone ?? '',
+    );
+    final cCodeCtrl = TextEditingController(
+      text: existingCustomer?.cCode ?? '',
+    );
+    final repCodeCtrl = TextEditingController(
+      text: existingCustomer?.repCode ?? '',
+    );
+    int? selectedBranchId = existingCustomer?.branchId ??
+        _resolveBranchId(existingCustomer?.branchName) ??
+        _resolveBranchId(widget.currentBranchId) ??
         (_branchesById.isNotEmpty ? _branchesById.keys.first : 1);
-    int? selectedChannelId = _channelsById.containsKey(2)
-        ? 2
-        : (_channelsById.isNotEmpty ? _channelsById.keys.first : 2);
+    int? selectedChannelId = existingCustomer?.channelId ??
+        (_channelsById.containsKey(2)
+            ? 2
+            : (_channelsById.isNotEmpty ? _channelsById.keys.first : 2));
+    String selectedGroupCode = existingCustomer != null &&
+            existingCustomer.effectiveCGroupCode.isNotEmpty
+        ? existingCustomer.effectiveCGroupCode
+        : OnyxCustomerGroups.defaultGroupCodeForChannelId(selectedChannelId);
+    bool groupManuallyEdited = isEditing;
     bool isSaving = false;
     String? saveError;
+
+    final Map<String, String> groupOptions = <String, String>{
+      ...OnyxCustomerGroups.defaultGroupsByCode,
+      if (selectedGroupCode.isNotEmpty &&
+          !OnyxCustomerGroups.defaultGroupsByCode.containsKey(selectedGroupCode))
+        selectedGroupCode: selectedGroupCode,
+    };
 
     await showModalBottomSheet<void>(
       context: context,
@@ -568,6 +677,10 @@ class _CustomersPageState extends State<CustomersPage> {
                 final storeName = nameCtrl.text.trim();
                 final region = regionCtrl.text.trim();
                 final phone = phoneCtrl.text.trim();
+                final cPhone = cPhoneCtrl.text.trim();
+                final cCode = cCodeCtrl.text.trim();
+                final repCode = repCodeCtrl.text.trim();
+                final groupCode = selectedGroupCode.trim();
                 final branchId = selectedBranchId!;
                 final channelId = selectedChannelId ?? 2;
                 final branchName = _branchesById[branchId] ??
@@ -596,29 +709,67 @@ class _CustomersPageState extends State<CustomersPage> {
                   if (validRepUuid != null) 'assigned_rep_id': validRepUuid,
                 };
 
-                Map<String, dynamic>? insertedRow;
+                Map<String, dynamic>? syncedRow;
                 if (AppConstants.isSupabaseConfigured) {
-                  insertedRow = await Supabase.instance.client
-                      .from(AppConstants.tableCustomers)
-                      .insert(dbPayload)
-                      .select(
-                        'id, customer_name, branch_id, channel_id, governorate, assigned_rep_id, created_at',
-                      )
-                      .maybeSingle();
+                  if (isEditing) {
+                    final int? existingDbId = int.tryParse(existingCustomer.id);
+                    if (existingDbId != null) {
+                      syncedRow = await Supabase.instance.client
+                          .from(AppConstants.tableCustomers)
+                          .update(dbPayload)
+                          .eq('id', existingDbId)
+                          .select(
+                            'id, customer_name, branch_id, channel_id, governorate, assigned_rep_id, created_at',
+                          )
+                          .maybeSingle();
+                    }
+                  } else {
+                    syncedRow = await Supabase.instance.client
+                        .from(AppConstants.tableCustomers)
+                        .insert(dbPayload)
+                        .select(
+                          'id, customer_name, branch_id, channel_id, governorate, assigned_rep_id, created_at',
+                        )
+                        .maybeSingle();
+                  }
                 }
 
-                final savedCustomer = insertedRow != null
+                final String effectiveId = syncedRow?['id']?.toString() ??
+                    existingCustomer?.id ??
+                    'CUST-${DateTime.now().millisecondsSinceEpoch}';
+                final String effectiveRepCode =
+                    repCode.isNotEmpty ? repCode : (validRepUuid ?? '');
+                final Map<String, dynamic> onyxMeta = <String, dynamic>{
+                  'C_CODE': cCode.isNotEmpty ? cCode : effectiveId,
+                  'C_A_NAME': storeName,
+                  'C_MOBILE': phone,
+                  'C_PHONE': cPhone,
+                  'REP_CODE': effectiveRepCode,
+                  'C_GROUP_CODE': groupCode,
+                  if (phone.isNotEmpty) 'phone': phone,
+                };
+
+                await _offlineSync.saveCustomerOnyxMetadata(
+                  effectiveId,
+                  onyxMeta,
+                );
+                await _offlineSync.saveCustomerOnyxMetadata(
+                  storeName,
+                  onyxMeta,
+                );
+
+                final savedCustomer = syncedRow != null
                     ? FieldCustomerModel.fromJson(
                         <String, dynamic>{
-                          ...insertedRow,
-                          if (phone.isNotEmpty) 'phone': phone,
+                          ...syncedRow,
+                          ...onyxMeta,
                         },
                         0,
                         branchesById: _branchesById,
                         channelsById: _channelsById,
                       )
                     : FieldCustomerModel(
-                        id: 'CUST-${DateTime.now().millisecondsSinceEpoch}',
+                        id: effectiveId,
                         storeName: storeName,
                         branchId: branchId,
                         branchName: branchName,
@@ -626,6 +777,10 @@ class _CustomersPageState extends State<CustomersPage> {
                         phone: phone,
                         channelId: channelId,
                         channel: channelName,
+                        cCode: cCode,
+                        cPhone: cPhone,
+                        repCode: effectiveRepCode,
+                        cGroupCode: groupCode,
                       );
 
                 if (mounted) {
@@ -646,8 +801,12 @@ class _CustomersPageState extends State<CustomersPage> {
 
                 if (mounted) {
                   _showInfoSnackBar(
-                    'تم حفظ واعتماد بيانات العميل "$storeName" بنجاح',
-                    icon: Icons.person_add_alt_1_rounded,
+                    isEditing
+                        ? 'تم تحديث بيانات العميل "$storeName" ومجموعته ($groupCode) بنجاح'
+                        : 'تم حفظ واعتماد بيانات العميل "$storeName" بنجاح',
+                    icon: isEditing
+                        ? Icons.edit_note_rounded
+                        : Icons.person_add_alt_1_rounded,
                   );
                 }
               } catch (error) {
@@ -699,27 +858,33 @@ class _CustomersPageState extends State<CustomersPage> {
                           ),
                         ),
                         const SizedBox(height: 16),
-                        const Row(
+                        Row(
                           children: [
                             CircleAvatar(
                               backgroundColor: AppConstants.softRoyalGold,
                               foregroundColor: AppConstants.deepNavyBlue,
-                              child: Icon(Icons.person_add_alt_1_rounded),
+                              child: Icon(
+                                isEditing
+                                    ? Icons.edit_note_rounded
+                                    : Icons.person_add_alt_1_rounded,
+                              ),
                             ),
-                            SizedBox(width: 12),
+                            const SizedBox(width: 12),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'إضافة عميل / منفذ بيع جديد',
-                                    style: TextStyle(
+                                    isEditing
+                                        ? 'تعديل بيانات العميل ومجموعته'
+                                        : 'إضافة عميل / منفذ بيع جديد',
+                                    style: const TextStyle(
                                       fontSize: 17,
                                       fontWeight: FontWeight.w800,
                                     ),
                                   ),
-                                  Text(
-                                    'ربط العميل بجدول العملاء (customers) والفرع وقناة البيع (channels)',
+                                  const Text(
+                                    'ربط العميل بجدول العملاء (customers) والفرع ومجموعة العملاء (C_GROUP_CODE)',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: Colors.black54,
@@ -735,7 +900,7 @@ class _CustomersPageState extends State<CustomersPage> {
                           controller: nameCtrl,
                           onChanged: (_) => setSheetState(() {}),
                           decoration: InputDecoration(
-                            labelText: 'اسم المحل / المنشأة التجارية',
+                            labelText: 'اسم المحل / المنشأة التجارية (C_A_NAME)',
                             hintText: 'مثال: سوبرماركت الجند الحديث',
                             prefixIcon: const Icon(Icons.storefront_rounded),
                             border: OutlineInputBorder(
@@ -793,9 +958,27 @@ class _CustomersPageState extends State<CustomersPage> {
                           textDirection: TextDirection.ltr,
                           textAlign: TextAlign.right,
                           decoration: InputDecoration(
-                            labelText: 'رقم الهاتف / الجوال للتواصل',
+                            labelText: 'رقم الجوال للتواصل (C_MOBILE)',
                             hintText: '77XXXXXXX',
                             prefixIcon: const Icon(Icons.phone_iphone_rounded),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        TextFormField(
+                          controller: cPhoneCtrl,
+                          keyboardType: TextInputType.phone,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
+                          decoration: InputDecoration(
+                            labelText: 'رقم الهاتف الثابت / الإضافي (C_PHONE - اختياري)',
+                            hintText: '01XXXXXX',
+                            prefixIcon: const Icon(Icons.call_outlined),
                             border: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(16),
                             ),
@@ -820,9 +1003,77 @@ class _CustomersPageState extends State<CustomersPage> {
                           }).toList(),
                           onChanged: (val) {
                             if (val != null) {
-                              setSheetState(() => selectedChannelId = val);
+                              setSheetState(() {
+                                selectedChannelId = val;
+                                if (!groupManuallyEdited) {
+                                  selectedGroupCode = OnyxCustomerGroups
+                                      .defaultGroupCodeForChannelId(val);
+                                }
+                              });
                             }
                           },
+                        ),
+                        const SizedBox(height: 14),
+                        DropdownButtonFormField<String>(
+                          value: selectedGroupCode,
+                          isExpanded: true,
+                          decoration: InputDecoration(
+                            labelText: 'مجموعة العملاء (C_GROUP_CODE)',
+                            prefixIcon: const Icon(Icons.group_work_outlined),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                          ),
+                          items: groupOptions.entries.map((entry) {
+                            return DropdownMenuItem<String>(
+                              value: entry.key,
+                              child: Text('${entry.key} • ${entry.value}'),
+                            );
+                          }).toList(),
+                          onChanged: (val) {
+                            if (val != null) {
+                              setSheetState(() {
+                                selectedGroupCode = val;
+                                groupManuallyEdited = true;
+                              });
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: cCodeCtrl,
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.right,
+                                decoration: InputDecoration(
+                                  labelText: 'رمز العميل (C_CODE)',
+                                  hintText: 'اختياري',
+                                  prefixIcon: const Icon(Icons.qr_code_rounded),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextFormField(
+                                controller: repCodeCtrl,
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.right,
+                                decoration: InputDecoration(
+                                  labelText: 'رمز المندوب (REP_CODE)',
+                                  hintText: 'اختياري',
+                                  prefixIcon: const Icon(Icons.badge_outlined),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                         if (saveError != null) ...[
                           const SizedBox(height: 14),
@@ -1121,9 +1372,48 @@ class _CustomersPageState extends State<CustomersPage> {
                                                       ),
                                                     ),
                                                   ),
+                                                  Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 2,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: AppConstants
+                                                          .cleanLightGrey,
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                        8,
+                                                      ),
+                                                    ),
+                                                    child: Text(
+                                                      customer
+                                                          .effectiveCGroupCode,
+                                                      textDirection:
+                                                          TextDirection.ltr,
+                                                      style: const TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                        color: AppConstants
+                                                            .deepNavyBlue,
+                                                      ),
+                                                    ),
+                                                  ),
                                                 ],
                                               ),
                                             ],
+                                          ),
+                                        ),
+                                        IconButton(
+                                          tooltip: 'تعديل بيانات العميل',
+                                          onPressed: () =>
+                                              _openAddCustomerSheet(
+                                            existingCustomer: customer,
+                                          ),
+                                          icon: const Icon(
+                                            Icons.edit_outlined,
+                                            color: AppConstants.deepNavyBlue,
                                           ),
                                         ),
                                         IconButton(

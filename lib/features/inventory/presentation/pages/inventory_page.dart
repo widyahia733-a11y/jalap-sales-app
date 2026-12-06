@@ -3,10 +3,13 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 import '../../../../core/widgets/quantity_calculator_sheet.dart';
 
 /// نموذج بيانات الصنف المرتبط بجدول `products` وكتالوج أصناف الربيع الرسمي (اصناف الربيع.xlsx - ORDER)
+/// ومتوافق مع حقول أونكس في جدولي `IAS_ITM_MST` و `IAS_ITM_DTL`:
+/// (`I_CODE`, `I_NAME`, `G_CODE`, `ITEM_SIZE`, `ITM_UNT`, `P_SIZE`).
 class ProductItemModel {
   final String id;
   final String code;
@@ -16,6 +19,9 @@ class ProductItemModel {
   final double cartonPrice;
   final int packPerCarton;
   final String imageAsset;
+  final String gCode;
+  final String itemSize;
+  final String itmUnt;
 
   const ProductItemModel({
     required this.id,
@@ -26,7 +32,31 @@ class ProductItemModel {
     required this.cartonPrice,
     required this.packPerCarton,
     required this.imageAsset,
+    this.gCode = '',
+    this.itemSize = '',
+    this.itmUnt = 'كرتون',
   });
+
+  String get iCode => code;
+  String get iName => name;
+  int get pSize => packPerCarton;
+  String get effectiveGCode {
+    if (gCode.trim().isNotEmpty) return gCode.trim();
+    final idx = AlRabieCatalog.categories.indexOf(category);
+    final groupNum = idx > 0 ? idx : 1;
+    return 'G-${groupNum.toString().padLeft(2, '0')}';
+  }
+
+  String get effectiveItemSize {
+    if (itemSize.trim().isNotEmpty) return itemSize.trim();
+    if (name.contains('1 لتر') || category.contains('1 لتر')) return '1 لتر';
+    if (name.contains('330')) return '330 مل';
+    if (name.contains('250')) return '250 مل';
+    if (name.contains('200')) return '200 مل';
+    if (name.contains('185')) return '185 مل';
+    if (name.contains('125')) return '125 مل';
+    return unit;
+  }
 
   factory ProductItemModel.fromAlRabie(AlRabieProduct p) {
     return ProductItemModel(
@@ -38,11 +68,16 @@ class ProductItemModel {
       cartonPrice: p.cartonPrice,
       packPerCarton: p.packPerCarton,
       imageAsset: p.imageAsset,
+      gCode: p.gCode,
+      itemSize: p.itemSize,
+      itmUnt: p.itmUnt,
     );
   }
 
   factory ProductItemModel.fromJson(Map<String, dynamic> json, int index) {
-    final rawCode = json['code']?.toString() ??
+    final rawCode = json['I_CODE']?.toString() ??
+        json['i_code']?.toString() ??
+        json['code']?.toString() ??
         json['sku']?.toString() ??
         json['item_code']?.toString();
     final matchedCatalogItem = AlRabieCatalog.findBySkuOrId(
@@ -53,9 +88,12 @@ class ProductItemModel {
     }
 
     final code = rawCode ?? 'JLP-${(3001 + index)}';
-    final name =
-        (json['name'] ?? json['product_name'] ?? 'صنف الربيع ${index + 1}')
-            .toString();
+    final name = (json['I_NAME'] ??
+            json['i_name'] ??
+            json['name'] ??
+            json['product_name'] ??
+            'صنف الربيع ${index + 1}')
+        .toString();
     final imageAsset = json['image_asset']?.toString() ??
         json['image_url']?.toString() ??
         AlRabieCatalog.resolveImageByCodeOrName(code, name);
@@ -67,9 +105,29 @@ class ProductItemModel {
       category: (json['category'] ?? 'عصير الربيع 185 مل').toString(),
       unit: (json['unit'] ?? 'كرتون (18 عبوة)').toString(),
       cartonPrice: _toDouble(json['price'] ?? json['carton_price'], 5400.0),
-      packPerCarton: _toInt(json['pack_per_carton'] ?? json['packs'], 18),
+      packPerCarton: _toInt(
+        json['P_SIZE'] ??
+            json['p_size'] ??
+            json['pack_per_carton'] ??
+            json['packs'],
+        18,
+      ),
       imageAsset: imageAsset,
+      gCode: (json['G_CODE'] ?? json['g_code'] ?? '').toString(),
+      itemSize: (json['ITEM_SIZE'] ?? json['item_size'] ?? '').toString(),
+      itmUnt: (json['ITM_UNT'] ?? json['itm_unt'] ?? 'كرتون').toString(),
     );
+  }
+
+  Map<String, dynamic> toOnyxJson() {
+    return {
+      'I_CODE': iCode,
+      'I_NAME': iName,
+      'G_CODE': effectiveGCode,
+      'ITEM_SIZE': effectiveItemSize,
+      'ITM_UNT': itmUnt,
+      'P_SIZE': pSize,
+    };
   }
 
   Map<String, dynamic> toJson() {
@@ -83,6 +141,7 @@ class ProductItemModel {
       'carton_price': cartonPrice,
       'pack_per_carton': packPerCarton,
       'image_asset': imageAsset,
+      ...toOnyxJson(),
     };
   }
 
@@ -100,7 +159,7 @@ class ProductItemModel {
   }
 }
 
-/// نموذج سجل الجرد الأسبوعي المرتبط بجدول `inventory_audits`
+/// نموذج سجل الجرد الأسبوعي المرتبط بجدول `inventory_audits` والمخزن (`WAREHOUSE_DETAILS`)
 class InventoryAuditEntry {
   final String productId;
   final int cartonCount;
@@ -109,6 +168,8 @@ class InventoryAuditEntry {
   final int returnedCount;
   final String notes;
   final DateTime auditedAt;
+  final String wCode;
+  final String wName;
 
   const InventoryAuditEntry({
     required this.productId,
@@ -118,6 +179,8 @@ class InventoryAuditEntry {
     required this.returnedCount,
     this.notes = '',
     required this.auditedAt,
+    this.wCode = '',
+    this.wName = '',
   });
 
   factory InventoryAuditEntry.fromJson(Map<String, dynamic> json) {
@@ -134,6 +197,8 @@ class InventoryAuditEntry {
       notes: json['notes']?.toString() ?? '',
       auditedAt: DateTime.tryParse(json['audited_at']?.toString() ?? '') ??
           DateTime.now(),
+      wCode: (json['W_CODE'] ?? json['w_code'] ?? '').toString(),
+      wName: (json['W_NAME'] ?? json['w_name'] ?? '').toString(),
     );
   }
 
@@ -144,6 +209,8 @@ class InventoryAuditEntry {
     int? returnedCount,
     String? notes,
     DateTime? auditedAt,
+    String? wCode,
+    String? wName,
   }) {
     return InventoryAuditEntry(
       productId: productId,
@@ -153,6 +220,8 @@ class InventoryAuditEntry {
       returnedCount: returnedCount ?? this.returnedCount,
       notes: notes ?? this.notes,
       auditedAt: auditedAt ?? this.auditedAt,
+      wCode: wCode ?? this.wCode,
+      wName: wName ?? this.wName,
     );
   }
 
@@ -166,6 +235,8 @@ class InventoryAuditEntry {
       'notes': notes,
       if (branchId != null) 'branch_id': branchId,
       if (userId != null) 'audited_by': userId,
+      if (wCode.isNotEmpty) 'W_CODE': wCode,
+      if (wName.isNotEmpty) 'W_NAME': wName,
       'audited_at': auditedAt.toIso8601String(),
     };
   }
@@ -192,6 +263,9 @@ class _InventoryPageState extends State<InventoryPage> {
 
   List<ProductItemModel> _allProducts = [];
   final Map<String, InventoryAuditEntry> _auditRecords = {};
+  List<OnyxWarehouseModel> _warehouses =
+      List<OnyxWarehouseModel>.from(OnyxWarehouseModel.defaultWarehouses);
+  String _selectedWarehouseCode = 'WH-01';
 
   String _selectedCategory = 'الكل';
   String _searchQuery = '';
@@ -206,6 +280,10 @@ class _InventoryPageState extends State<InventoryPage> {
     _allProducts = AlRabieCatalog.items
         .map(ProductItemModel.fromAlRabie)
         .toList();
+    _selectedWarehouseCode = OnyxWarehouseModel.resolveDefaultWarehouse(
+      branchName: widget.currentBranchId,
+      warehouses: _warehouses,
+    ).wCode;
     _initializeInventoryData();
   }
 
@@ -236,7 +314,15 @@ class _InventoryPageState extends State<InventoryPage> {
       _allProducts.map((p) => p.toJson()).toList(),
     );
 
-    // 2. استرجاع ودمج سجلات الجرد المحلية حسب SKU أو معرف الصنف (مع افتراض 0 للأصناف غير المجرودة)
+    // 2. تحميل المخازن المعتمدة (WAREHOUSE_DETAILS) واسترجاع سجلات الجرد المحلية حسب SKU
+    try {
+      _warehouses = await _offlineSync.fetchOnyxWarehouses();
+      if (!_warehouses.any((w) => w.wCode == _selectedWarehouseCode) &&
+          _warehouses.isNotEmpty) {
+        _selectedWarehouseCode = _warehouses.first.wCode;
+      }
+    } catch (_) {}
+
     final cachedAuditsMap = _offlineSync.getCachedInventoryAudits();
     if (cachedAuditsMap.isNotEmpty) {
       cachedAuditsMap.forEach((key, map) {
@@ -256,6 +342,8 @@ class _InventoryPageState extends State<InventoryPage> {
             returnedCount: entry.returnedCount,
             notes: entry.notes,
             auditedAt: entry.auditedAt,
+            wCode: entry.wCode,
+            wName: entry.wName,
           );
         }
       });
@@ -423,6 +511,13 @@ class _InventoryPageState extends State<InventoryPage> {
 
     ProductItemModel selectedProduct = initialProduct ?? _allProducts.first;
     final existing = _auditRecords[selectedProduct.id];
+    String selectedWCode = (existing != null && existing.wCode.isNotEmpty)
+        ? existing.wCode
+        : _selectedWarehouseCode;
+    if (!_warehouses.any((w) => w.wCode == selectedWCode) &&
+        _warehouses.isNotEmpty) {
+      selectedWCode = _warehouses.first.wCode;
+    }
 
     final cartonCtrl = TextEditingController(
       text: (existing?.cartonCount ?? 10).toString(),
@@ -474,6 +569,10 @@ class _InventoryPageState extends State<InventoryPage> {
 
             Future<void> saveAuditEntry() async {
               setSheetState(() => isSaving = true);
+              final selectedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+                wCode: selectedWCode,
+                warehouses: _warehouses,
+              );
 
               final entry = InventoryAuditEntry(
                 productId: selectedProduct.id,
@@ -483,9 +582,12 @@ class _InventoryPageState extends State<InventoryPage> {
                 returnedCount: int.tryParse(returnedCtrl.text) ?? 0,
                 notes: notesCtrl.text.trim(),
                 auditedAt: DateTime.now(),
+                wCode: selectedWh.wCode,
+                wName: selectedWh.wName,
               );
 
               setState(() {
+                _selectedWarehouseCode = selectedWh.wCode;
                 _auditRecords[selectedProduct.id] = entry;
               });
 
@@ -598,7 +700,7 @@ class _InventoryPageState extends State<InventoryPage> {
                           return DropdownMenuItem<ProductItemModel>(
                             value: prod,
                             child: Text(
-                              '${prod.code} - ${prod.name}',
+                              '${prod.iCode} - ${prod.iName} (${prod.itmUnt}: ${prod.pSize} × ${prod.effectiveItemSize})',
                               overflow: TextOverflow.ellipsis,
                             ),
                           );
@@ -609,6 +711,29 @@ class _InventoryPageState extends State<InventoryPage> {
                             selectedProduct = val;
                             loadProductValues(val);
                           });
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        value: selectedWCode,
+                        isExpanded: true,
+                        decoration: InputDecoration(
+                          labelText: 'المخزن المجرود (W_CODE / W_NAME)',
+                          prefixIcon: const Icon(Icons.warehouse_outlined),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        items: _warehouses.map((wh) {
+                          return DropdownMenuItem<String>(
+                            value: wh.wCode,
+                            child: Text(wh.displayLabel),
+                          );
+                        }).toList(),
+                        onChanged: (val) {
+                          if (val != null) {
+                            setSheetState(() => selectedWCode = val);
+                          }
                         },
                       ),
                       const SizedBox(height: 16),
@@ -1078,6 +1203,15 @@ class _InventoryPageState extends State<InventoryPage> {
                                                     fontSize: 14.5,
                                                     color: AppConstants
                                                         .deepNavyBlue,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 3),
+                                                Text(
+                                                  'الوحدة: ${product.itmUnt} (${product.pSize} عبوة • ${product.effectiveItemSize}) • المجموعة: ${product.effectiveGCode}',
+                                                  style: const TextStyle(
+                                                    fontSize: 11,
+                                                    color: Colors.black54,
+                                                    fontWeight: FontWeight.w600,
                                                   ),
                                                 ),
                                               ],

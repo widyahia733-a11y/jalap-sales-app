@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'app_constants.dart';
 
 /// نموذج الصنف المعتمد من كتالوج شركة الربيع الرسمي (ملف: اصناف الربيع.xlsx - ورقة ORDER)
+/// متوافق مع حقول أونكس في جدولي `IAS_ITM_MST` و `IAS_ITM_DTL`:
+/// (`I_CODE`, `I_NAME`, `G_CODE`, `ITEM_SIZE`, `ITM_UNT`, `P_SIZE`).
 class AlRabieProduct {
   final String id;
   final String code;
@@ -24,6 +26,47 @@ class AlRabieProduct {
     required this.imageAsset,
   });
 
+  /// رقم الصنف المرجعي في أونكس (`I_CODE`)
+  String get iCode => code;
+
+  /// اسم الصنف المرجعي في أونكس (`I_NAME`)
+  String get iName => name;
+
+  /// رمز مجموعة الصنف المرجعي (`G_CODE`)
+  String get gCode {
+    final idx = AlRabieCatalog.categories.indexOf(category);
+    final groupNum = idx > 0 ? idx : 1;
+    return 'G-${groupNum.toString().padLeft(2, '0')}';
+  }
+
+  /// وحدة الصنف المرجعية (`ITM_UNT`)
+  String get itmUnt => 'كرتون';
+
+  /// حجم العبوة / التعبئة (`P_SIZE`)
+  int get pSize => packPerCarton;
+
+  /// مقاس/حجم الصنف (`ITEM_SIZE`)
+  String get itemSize {
+    if (name.contains('1 لتر') || category.contains('1 لتر')) return '1 لتر';
+    if (name.contains('330')) return '330 مل';
+    if (name.contains('250')) return '250 مل';
+    if (name.contains('200')) return '200 مل';
+    if (name.contains('185')) return '185 مل';
+    if (name.contains('125')) return '125 مل';
+    return unit;
+  }
+
+  Map<String, dynamic> toOnyxJson() {
+    return {
+      'I_CODE': iCode,
+      'I_NAME': iName,
+      'G_CODE': gCode,
+      'ITEM_SIZE': itemSize,
+      'ITM_UNT': itmUnt,
+      'P_SIZE': pSize,
+    };
+  }
+
   Map<String, dynamic> toJson() {
     return {
       'id': id,
@@ -35,6 +78,12 @@ class AlRabieProduct {
       'pack_per_carton': packPerCarton,
       'carton_price': cartonPrice,
       'image_asset': imageAsset,
+      'I_CODE': iCode,
+      'I_NAME': iName,
+      'G_CODE': gCode,
+      'ITEM_SIZE': itemSize,
+      'ITM_UNT': itmUnt,
+      'P_SIZE': pSize,
     };
   }
 }

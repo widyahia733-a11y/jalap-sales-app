@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../constants/al_rabie_catalog.dart';
 import '../constants/app_constants.dart';
+import '../models/onyx_models.dart';
 
 /// عنصر عملية ميدانية محفوظة في طابور المزامنة (Sync Queue) عند العمل بدون إنترنت
 class SyncQueueOperation {
@@ -62,6 +63,9 @@ class OfflineSyncService {
   static const String _keyReportsCache = 'jalap_cache_reports_v13';
   static const String _keySyncQueue = 'jalap_sync_queue_v13';
   static const String _keyCatalogSyncedToSupabase = 'jalap_alrabie_supabase_synced_v3';
+  static const String _keyCustomerOnyxMeta = 'jalap_onyx_customers_meta_v1';
+  static const String _keyRepOnyxMeta = 'jalap_onyx_reps_meta_v1';
+  static const String _keyWarehousesCache = 'jalap_onyx_warehouses_v1';
 
   static const List<String> _legacyCacheKeysToPurge = [
     'jalap_cache_products_v1',
@@ -224,6 +228,95 @@ class OfflineSyncService {
 
   List<Map<String, dynamic>> getCachedReportRecords() {
     return _readJsonList(_keyReportsCache);
+  }
+
+  // ===========================================================================
+  // مواءمة وحفظ بيانات أونكس المرجعية محلياً (CUSTOMER, SALES_MAN, WAREHOUSE_DETAILS)
+  // ===========================================================================
+
+  Future<void> saveCustomerOnyxMetadata(
+    String key,
+    Map<String, dynamic> meta,
+  ) async {
+    final trimmedKey = key.trim();
+    if (trimmedKey.isEmpty) return;
+    _prefs ??= await SharedPreferences.getInstance();
+    final map = getCustomerOnyxMetadataMap();
+    map[trimmedKey] = Map<String, dynamic>.from(meta);
+    await _prefs!.setString(_keyCustomerOnyxMeta, jsonEncode(map));
+  }
+
+  Map<String, Map<String, dynamic>> getCustomerOnyxMetadataMap() {
+    return _readNestedStringMap(_keyCustomerOnyxMeta);
+  }
+
+  Future<void> saveRepOnyxMetadata(
+    String repId,
+    Map<String, dynamic> meta,
+  ) async {
+    final trimmedKey = repId.trim();
+    if (trimmedKey.isEmpty) return;
+    _prefs ??= await SharedPreferences.getInstance();
+    final map = getRepOnyxMetadataMap();
+    map[trimmedKey] = Map<String, dynamic>.from(meta);
+    await _prefs!.setString(_keyRepOnyxMeta, jsonEncode(map));
+  }
+
+  Map<String, Map<String, dynamic>> getRepOnyxMetadataMap() {
+    return _readNestedStringMap(_keyRepOnyxMeta);
+  }
+
+  Future<List<OnyxWarehouseModel>> fetchOnyxWarehouses() async {
+    final cached = _readJsonList(_keyWarehousesCache);
+    List<OnyxWarehouseModel> result = cached.isNotEmpty
+        ? cached.map(OnyxWarehouseModel.fromJson).toList()
+        : List<OnyxWarehouseModel>.from(OnyxWarehouseModel.defaultWarehouses);
+
+    if (AppConstants.isSupabaseConfigured && isOnlineNotifier.value) {
+      try {
+        final List<dynamic> rows = await Supabase.instance.client
+            .from('warehouse_details')
+            .select()
+            .limit(50);
+        if (rows.isNotEmpty) {
+          final loaded = rows
+              .whereType<Map>()
+              .map((r) => OnyxWarehouseModel.fromJson(Map<String, dynamic>.from(r)))
+              .where((w) => !w.inactive)
+              .toList();
+          if (loaded.isNotEmpty) {
+            result = loaded;
+            await _saveJsonList(
+              _keyWarehousesCache,
+              result.map((w) => w.toOnyxJson()).toList(),
+            );
+          }
+        }
+      } catch (_) {
+        // جدول warehouse_details غير مضاف بعد في Supabase — يتم الاعتماد على المخازن الافتراضية المرتبطة بالفروع
+      }
+    }
+
+    return result.where((w) => !w.inactive).toList();
+  }
+
+  Map<String, Map<String, dynamic>> _readNestedStringMap(String key) {
+    final raw = _prefs?.getString(key);
+    if (raw == null || raw.isEmpty) return <String, Map<String, dynamic>>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return decoded.map(
+          (k, v) => MapEntry(
+            k.toString(),
+            v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{},
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Nested map read warning ($key): $e');
+    }
+    return <String, Map<String, dynamic>>{};
   }
 
   /// جلب قائمة أسماء العملاء الحقيقيين المسجلين في Supabase والمرتبطين بفرع المندوب (أو جميع الفروع للمشرف)

@@ -1,4 +1,5 @@
-/// نموذج بيانات ملف المستخدم المرتبط بجدول `users_profiles` في قاعدة بيانات Supabase.
+/// نموذج بيانات ملف المستخدم المرتبط بجدول `users_profiles` في قاعدة بيانات Supabase
+/// ومتوافق مع حقول جدول `SALES_MAN` في نظام أونكس (`REPRS_CODE`, `REPRS_A_NAME`, `R_MOBILE`, `R_PHONE`, `W_CODE`).
 class UserProfileModel {
   /// المعرف الفريد للمستخدم (UUID)
   final String id;
@@ -12,7 +13,7 @@ class UserProfileModel {
   /// الاسم الكامل للمستخدم أو المندوب
   final String fullName;
 
-  /// رقم الهاتف المسجل في جدول `users_profiles`
+  /// رقم الهاتف المسجل في جدول `users_profiles` (`R_MOBILE`)
   final String phone;
 
   /// الدور الوظيفي والصلاحية ('admin' أو 'sales_rep')
@@ -30,6 +31,15 @@ class UserProfileModel {
   /// تاريخ إنشاء الحساب
   final DateTime? createdAt;
 
+  /// رمز المندوب القياسي في أونكس (`REPRS_CODE`)
+  final String reprsCode;
+
+  /// رقم الهاتف الإضافي للمندوب في أونكس (`R_PHONE`)
+  final String rPhone;
+
+  /// رمز المخزن المرتبط بالمندوب في أونكس (`W_CODE`)
+  final String wCode;
+
   const UserProfileModel({
     required this.id,
     required this.email,
@@ -41,7 +51,28 @@ class UserProfileModel {
     this.branchNumber,
     this.isActive = true,
     this.createdAt,
+    this.reprsCode = '',
+    this.rPhone = '',
+    this.wCode = '',
   });
+
+  /// رمز المندوب المعتمد (`REPRS_CODE`)
+  String get effectiveReprsCode => reprsCode.trim().isNotEmpty
+      ? reprsCode.trim()
+      : (username.trim().isNotEmpty ? username.trim() : id);
+
+  /// اسم المندوب المعتمد (`REPRS_A_NAME`)
+  String get reprsAName => fullName;
+
+  /// رقم الجوال المعتمد (`R_MOBILE`)
+  String get rMobile => phone;
+
+  /// رمز المخزن الفعلي المرتبط بالمندوب (`W_CODE`)
+  String get effectiveWCode {
+    if (wCode.trim().isNotEmpty) return wCode.trim();
+    final bNum = branchNumber ?? 1;
+    return 'WH-${bNum.toString().padLeft(2, '0')}';
+  }
 
   /// الفروع السبعة الرسمية المعتمدة في جدول `branches` بقاعدة بيانات Supabase
   static const Map<int, String> officialBranchesById = {
@@ -103,19 +134,29 @@ class UserProfileModel {
   // دوال التحويل من وإلى JSON (Serialization) مع التعامل الآمن مع القيم الفارغة
   // ===========================================================================
 
-  /// إنشاء كائن [UserProfileModel] من خريطة بيانات JSON قادمة من Supabase
+  /// إنشاء كائن [UserProfileModel] من خريطة بيانات JSON قادمة من Supabase أو أونكس
   factory UserProfileModel.fromJson(Map<String, dynamic> json) {
     final rawRole = json['role']?.toString() ?? 'sales_rep';
     final rawUsername =
-        (json['username'] ?? json['email'])?.toString().trim() ?? '';
-    final rawBranch = json['branch_id'] ?? json['branchId'];
+        (json['username'] ?? json['email'] ?? json['REPRS_CODE'] ?? json['reprs_code'])
+                ?.toString()
+                .trim() ??
+            '';
+    final rawBranch =
+        json['branch_id'] ?? json['branchId'] ?? json['CONN_BRN_NO'];
 
     return UserProfileModel(
       id: json['id']?.toString() ?? '',
       email: (json['email'] ?? json['username'])?.toString() ?? '',
       username: rawUsername,
-      fullName: (json['full_name'] ?? json['fullName'])?.toString() ?? 'مستخدم',
-      phone: json['phone']?.toString() ?? '',
+      fullName: (json['full_name'] ??
+              json['fullName'] ??
+              json['REPRS_A_NAME'] ??
+              json['reprs_a_name'] ??
+              'مستخدم')
+          .toString(),
+      phone: (json['phone'] ?? json['R_MOBILE'] ?? json['r_mobile'] ?? '')
+          .toString(),
       role: rawRole,
       branchId: resolveBranchName(rawBranch, role: rawRole),
       branchNumber: resolveBranchNumber(rawBranch),
@@ -124,7 +165,22 @@ class UserProfileModel {
         defaultValue: true,
       ),
       createdAt: _parseDateTime(json['created_at'] ?? json['createdAt']),
+      reprsCode:
+          (json['REPRS_CODE'] ?? json['reprs_code'] ?? '').toString().trim(),
+      rPhone: (json['R_PHONE'] ?? json['r_phone'] ?? '').toString().trim(),
+      wCode: (json['W_CODE'] ?? json['w_code'] ?? '').toString().trim(),
     );
+  }
+
+  /// تحويل كائن [UserProfileModel] إلى خريطة متوافقة مع جدول `SALES_MAN` في أونكس
+  Map<String, dynamic> toOnyxJson() {
+    return {
+      'REPRS_CODE': effectiveReprsCode,
+      'REPRS_A_NAME': reprsAName,
+      'R_MOBILE': rMobile,
+      'R_PHONE': rPhone,
+      'W_CODE': effectiveWCode,
+    };
   }
 
   /// تحويل كائن [UserProfileModel] إلى خريطة بيانات JSON لإرسالها إلى Supabase
@@ -153,6 +209,9 @@ class UserProfileModel {
     int? branchNumber,
     bool? isActive,
     DateTime? createdAt,
+    String? reprsCode,
+    String? rPhone,
+    String? wCode,
   }) {
     return UserProfileModel(
       id: id ?? this.id,
@@ -165,6 +224,9 @@ class UserProfileModel {
       branchNumber: branchNumber ?? this.branchNumber,
       isActive: isActive ?? this.isActive,
       createdAt: createdAt ?? this.createdAt,
+      reprsCode: reprsCode ?? this.reprsCode,
+      rPhone: rPhone ?? this.rPhone,
+      wCode: wCode ?? this.wCode,
     );
   }
 

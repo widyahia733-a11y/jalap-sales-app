@@ -6,7 +6,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/audit_log_service.dart';
+import '../../../../core/utils/offline_sync_service.dart';
 import '../../../auth/data/models/user_profile_model.dart';
 
 /// شاشة إدارة المناديب الميدانيين (Sales Reps Management) - مخصصة للمشرف / مدير النظام (Admin Only)
@@ -30,6 +32,8 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
   List<UserProfileModel> _salesReps = <UserProfileModel>[];
   Map<int, String> _branchesMap =
       Map<int, String>.from(UserProfileModel.officialBranchesById);
+  List<OnyxWarehouseModel> _warehouses =
+      List<OnyxWarehouseModel>.from(OnyxWarehouseModel.defaultWarehouses);
 
   String _searchQuery = '';
   String _statusFilter = 'الكل'; // 'الكل', 'نشط', 'موقوف'
@@ -97,7 +101,11 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
           debugPrint('Branches fetch info: $e');
         }
 
-        // 2. جلب المناديب المسجلين من جدول users_profiles
+        // 2. جلب المناديب المسجلين من جدول users_profiles ومواءمة بيانات أونكس (SALES_MAN)
+        _warehouses = await OfflineSyncService.instance.fetchOnyxWarehouses();
+        final repOnyxMeta =
+            OfflineSyncService.instance.getRepOnyxMetadataMap();
+
         final List<dynamic> rows = await supabase
             .from(AppConstants.tableUsersProfiles)
             .select(
@@ -109,18 +117,23 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
         final List<UserProfileModel> loadedReps = <UserProfileModel>[];
         for (final raw in rows) {
           if (raw is Map<String, dynamic>) {
+            final repId = raw['id']?.toString() ?? '';
+            final meta = repOnyxMeta[repId];
+            final mergedRow = meta != null
+                ? <String, dynamic>{...raw, ...meta}
+                : raw;
             final branchNum =
-                UserProfileModel.resolveBranchNumber(raw['branch_id']);
+                UserProfileModel.resolveBranchNumber(mergedRow['branch_id']);
             final branchLabel = branchNum != null &&
                     _branchesMap.containsKey(branchNum)
                 ? _branchesMap[branchNum]!
                 : UserProfileModel.resolveBranchName(
-                    raw['branch_id'],
+                    mergedRow['branch_id'],
                     role: 'sales_rep',
                   );
 
             loadedReps.add(
-              UserProfileModel.fromJson(raw).copyWith(
+              UserProfileModel.fromJson(mergedRow).copyWith(
                 branchId: branchLabel,
                 branchNumber: branchNum ?? 1,
               ),
@@ -352,12 +365,30 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
     final TextEditingController phoneCtrl = TextEditingController(
       text: existingRep?.phone ?? '',
     );
+    final TextEditingController rPhoneCtrl = TextEditingController(
+      text: existingRep?.rPhone ?? '',
+    );
+    final TextEditingController reprsCodeCtrl = TextEditingController(
+      text: existingRep?.reprsCode ?? '',
+    );
     final TextEditingController passwordCtrl = TextEditingController();
 
     int selectedBranchId = existingRep?.branchNumber ?? 1;
     if (!_branchesMap.containsKey(selectedBranchId)) {
       selectedBranchId = _branchesMap.keys.first;
     }
+    String selectedWCode = existingRep != null &&
+            existingRep.wCode.trim().isNotEmpty
+        ? existingRep.wCode.trim()
+        : OnyxWarehouseModel.resolveDefaultWarehouse(
+            branchNumber: selectedBranchId,
+            warehouses: _warehouses,
+          ).wCode;
+    if (!_warehouses.any((w) => w.wCode == selectedWCode) &&
+        _warehouses.isNotEmpty) {
+      selectedWCode = _warehouses.first.wCode;
+    }
+    bool warehouseManuallyEdited = isEditing;
     bool isActive = existingRep?.isActive ?? true;
     bool isSaving = false;
     bool obscurePass = true;
@@ -383,14 +414,18 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
               final fullName = fullNameCtrl.text.trim();
               final username = usernameCtrl.text.trim();
               final phone = phoneCtrl.text.trim();
+              final rPhone = rPhoneCtrl.text.trim();
+              final reprsCode = reprsCodeCtrl.text.trim();
               final password = passwordCtrl.text;
               final branchName =
                   _branchesMap[selectedBranchId] ?? 'فرع صنعاء';
 
               try {
                 final supabase = Supabase.instance.client;
+                late final String targetRepId;
 
                 if (isEditing) {
+                  targetRepId = existingRep.id;
                   await supabase
                       .from(AppConstants.tableUsersProfiles)
                       .update({
@@ -410,6 +445,7 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                   }
                 } else {
                   final String newRepId = _generateUuidV4();
+                  targetRepId = newRepId;
 
                   // حفظ كلمة المرور المخصصة للمندوب الجديد
                   if (password.isNotEmpty) {
@@ -433,6 +469,18 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                     'is_active': isActive,
                   });
                 }
+
+                await OfflineSyncService.instance.saveRepOnyxMetadata(
+                  targetRepId,
+                  <String, dynamic>{
+                    'REPRS_CODE':
+                        reprsCode.isNotEmpty ? reprsCode : username,
+                    'REPRS_A_NAME': fullName,
+                    'R_MOBILE': phone,
+                    'R_PHONE': rPhone,
+                    'W_CODE': selectedWCode,
+                  },
+                );
 
                 await AuditLogService.instance.logAction(
                   userId: 'admin_master',
@@ -666,7 +714,7 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                           textDirection: TextDirection.ltr,
                           textAlign: TextAlign.right,
                           decoration: InputDecoration(
-                            labelText: 'رقم الهاتف / الجوال',
+                            labelText: 'رقم الهاتف / الجوال (R_MOBILE)',
                             hintText: '77XXXXXXX',
                             prefixIcon: const Icon(Icons.phone_iphone_rounded),
                             border: OutlineInputBorder(
@@ -679,6 +727,46 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                             }
                             return null;
                           },
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: rPhoneCtrl,
+                                keyboardType: TextInputType.phone,
+                                inputFormatters: [
+                                  FilteringTextInputFormatter.digitsOnly,
+                                ],
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.right,
+                                decoration: InputDecoration(
+                                  labelText: 'هاتف ثابت (R_PHONE - اختياري)',
+                                  hintText: '01XXXXXX',
+                                  prefixIcon: const Icon(Icons.call_outlined),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextFormField(
+                                controller: reprsCodeCtrl,
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.right,
+                                decoration: InputDecoration(
+                                  labelText: 'رمز المندوب (REPRS_CODE)',
+                                  hintText: 'اختياري',
+                                  prefixIcon: const Icon(Icons.qr_code_rounded),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 12),
                         DropdownButtonFormField<int>(
@@ -699,7 +787,42 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                           }).toList(),
                           onChanged: (val) {
                             if (val != null) {
-                              setSheetState(() => selectedBranchId = val);
+                              setSheetState(() {
+                                selectedBranchId = val;
+                                if (!warehouseManuallyEdited) {
+                                  selectedWCode = OnyxWarehouseModel
+                                      .resolveDefaultWarehouse(
+                                    branchNumber: val,
+                                    warehouses: _warehouses,
+                                  ).wCode;
+                                }
+                              });
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          value: selectedWCode,
+                          isExpanded: true,
+                          decoration: InputDecoration(
+                            labelText: 'المخزن المرتبط بالمندوب (W_CODE)',
+                            prefixIcon: const Icon(Icons.warehouse_outlined),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          items: _warehouses.map((wh) {
+                            return DropdownMenuItem<String>(
+                              value: wh.wCode,
+                              child: Text(wh.displayLabel),
+                            );
+                          }).toList(),
+                          onChanged: (val) {
+                            if (val != null) {
+                              setSheetState(() {
+                                selectedWCode = val;
+                                warehouseManuallyEdited = true;
+                              });
                             }
                           },
                         ),
@@ -1258,6 +1381,41 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                                                     ],
                                                   ),
                                                 ),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 10,
+                                                  vertical: 5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: AppConstants
+                                                      .cleanLightGrey,
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    const Icon(
+                                                      Icons.warehouse_outlined,
+                                                      size: 14,
+                                                      color: Colors.black54,
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    Text(
+                                                      rep.effectiveWCode,
+                                                      textDirection:
+                                                          TextDirection.ltr,
+                                                      style: const TextStyle(
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
                                             ],
                                           ),
                                         ),

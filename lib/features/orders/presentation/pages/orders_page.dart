@@ -3,6 +3,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/audit_log_service.dart';
 import '../../../../core/utils/offline_sync_service.dart';
 import '../../../../core/widgets/quantity_calculator_sheet.dart';
@@ -73,13 +74,17 @@ extension OrderStatusExtension on OrderStatus {
   }
 }
 
-/// عنصر سطر داخل الفاتورة / الطلب
+/// عنصر سطر داخل الفاتورة / الطلب متوافق مع حقول الصنف في أونكس (`IAS_ITM_MST` / `IAS_ITM_DTL`)
 class OrderLineItem {
   final String code;
   final String productName;
   final String category;
   final String imageAsset;
   final double unitPrice;
+  final String gCode;
+  final String itemSize;
+  final String itmUnt;
+  final int pSize;
   int quantity;
 
   OrderLineItem({
@@ -88,13 +93,17 @@ class OrderLineItem {
     required this.category,
     required this.imageAsset,
     required this.unitPrice,
+    this.gCode = '',
+    this.itemSize = '',
+    this.itmUnt = 'كرتون',
+    this.pSize = 18,
     this.quantity = 0,
   });
 
   double get lineTotal => unitPrice * quantity;
 }
 
-/// نموذج الطلب الميداني المرتبط بجدول `orders`
+/// نموذج الطلب الميداني المرتبط بجدول `orders` وبالمخزن (`WAREHOUSE_DETAILS`)
 class FieldOrderModel {
   final String id;
   final String orderNumber;
@@ -105,6 +114,8 @@ class FieldOrderModel {
   final double totalAmount;
   final DateTime createdAt;
   final List<String> summaryItems;
+  final String wCode;
+  final String wName;
 
   const FieldOrderModel({
     required this.id,
@@ -116,6 +127,8 @@ class FieldOrderModel {
     required this.totalAmount,
     required this.createdAt,
     this.summaryItems = const [],
+    this.wCode = '',
+    this.wName = '',
   });
 
   factory FieldOrderModel.fromJson(
@@ -176,6 +189,8 @@ class FieldOrderModel {
           ) ??
           DateTime.now(),
       summaryItems: parsedSummary,
+      wCode: (json['W_CODE'] ?? json['w_code'] ?? '').toString(),
+      wName: (json['W_NAME'] ?? json['w_name'] ?? '').toString(),
     );
   }
 
@@ -190,6 +205,8 @@ class FieldOrderModel {
       'total_amount': totalAmount,
       'created_at': createdAt.toIso8601String(),
       'summary_items': summaryItems,
+      if (wCode.isNotEmpty) 'W_CODE': wCode,
+      if (wName.isNotEmpty) 'W_NAME': wName,
     };
   }
 
@@ -228,6 +245,8 @@ class _OrdersPageState extends State<OrdersPage> {
 
   List<FieldOrderModel> _orders = [];
   List<String> _availableCustomers = <String>[];
+  List<OnyxWarehouseModel> _warehouses =
+      List<OnyxWarehouseModel>.from(OnyxWarehouseModel.defaultWarehouses);
   OrderStatus? _selectedFilter;
   bool _isLoading = false;
 
@@ -315,7 +334,11 @@ class _OrdersPageState extends State<OrdersPage> {
       await _persistOrdersLocally();
     }
 
-    // 2. محاولة التحديث من Supabase إذا كان متصلاً
+    // 2. تحديث قائمة المخازن المعتمدة ومحاولة التحديث من Supabase إذا كان متصلاً
+    try {
+      _warehouses = await _offlineSync.fetchOnyxWarehouses();
+    } catch (_) {}
+
     if (AppConstants.isSupabaseConfigured) {
       final supabase = Supabase.instance.client;
       final Map<int, String> customersById = <int, String>{};
@@ -477,11 +500,23 @@ class _OrdersPageState extends State<OrdersPage> {
           category: p.category,
           imageAsset: p.imageAsset,
           unitPrice: p.cartonPrice,
+          gCode: p.gCode,
+          itemSize: p.itemSize,
+          itmUnt: p.itmUnt,
+          pSize: p.pSize,
           quantity: 0,
         );
       },
     );
 
+    String selectedWCode = OnyxWarehouseModel.resolveDefaultWarehouse(
+      branchName: widget.currentBranchId,
+      warehouses: _warehouses,
+    ).wCode;
+    if (!_warehouses.any((w) => w.wCode == selectedWCode) &&
+        _warehouses.isNotEmpty) {
+      selectedWCode = _warehouses.first.wCode;
+    }
     bool isSubmitting = false;
     String? submitError;
 
@@ -538,6 +573,11 @@ class _OrdersPageState extends State<OrdersPage> {
                     ? 'عميل عام (بدون تحديد)'
                     : rawCustomer;
                 final branchName = widget.currentBranchId ?? 'فرع صنعاء';
+                final selectedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+                  wCode: selectedWCode,
+                  branchName: branchName,
+                  warehouses: _warehouses,
+                );
 
                 String? validRepUuid;
                 if (_isValidUuid(widget.currentUserId)) {
@@ -590,6 +630,8 @@ class _OrdersPageState extends State<OrdersPage> {
                   totalAmount: grandTotal,
                   createdAt: now,
                   summaryItems: selectedSummaries,
+                  wCode: selectedWh.wCode,
+                  wName: selectedWh.wName,
                 );
 
                 if (mounted) {
@@ -616,6 +658,10 @@ class _OrdersPageState extends State<OrdersPage> {
                     'image_asset': line.imageAsset,
                     'carton_qty': line.quantity,
                     'pack_qty': 0,
+                    'w_code': selectedWh.wCode,
+                    'w_name': selectedWh.wName,
+                    'W_CODE': selectedWh.wCode,
+                    'W_NAME': selectedWh.wName,
                     'created_at': newOrder.createdAt.toIso8601String(),
                   });
                 }
@@ -628,7 +674,7 @@ class _OrdersPageState extends State<OrdersPage> {
                   actionType: 'create_order',
                   targetEntity: newOrder.orderNumber,
                   details:
-                      'إنشاء طلب بضاعة (${newOrder.itemsCount} كرتون) - العميل: ${newOrder.customerName}',
+                      'إنشاء طلب بضاعة (${newOrder.itemsCount} كرتون) - العميل: ${newOrder.customerName} - المخزن: ${selectedWh.wCode}',
                 );
 
                 await _loadOrders(showLoader: false);
@@ -729,7 +775,53 @@ class _OrdersPageState extends State<OrdersPage> {
                           'اكتب اسم العميل يدوياً أو اختر من القائمة (اختياري)...',
                       onChanged: (_) => setSheetState(() {}),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<String>(
+                      value: selectedWCode,
+                      isExpanded: true,
+                      decoration: InputDecoration(
+                        labelText: 'المخزن المربوط بالطلب (W_CODE / W_NAME)',
+                        prefixIcon: const Icon(
+                          Icons.warehouse_outlined,
+                          color: AppConstants.deepNavyBlue,
+                          size: 20,
+                        ),
+                        filled: true,
+                        fillColor: AppConstants.cleanLightGrey,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                      ),
+                      items: _warehouses.map((wh) {
+                        return DropdownMenuItem<String>(
+                          value: wh.wCode,
+                          child: Text(
+                            wh.displayLabel,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                              color: AppConstants.deepNavyBlue,
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (val) {
+                        if (val != null) {
+                          setSheetState(() => selectedWCode = val);
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 12),
                     const Text(
                       'اضغط على خانة الكمية لفتح الحاسبة الرقمية وإدخال الكراتين:',
                       style: TextStyle(
@@ -800,6 +892,15 @@ class _OrdersPageState extends State<OrdersPage> {
                                                 : FontWeight.w600,
                                             fontSize: 13.5,
                                             color: AppConstants.deepNavyBlue,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '${line.itmUnt} (${line.pSize} × ${line.itemSize})',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.black54,
+                                            fontWeight: FontWeight.w600,
                                           ),
                                         ),
                                       ],
