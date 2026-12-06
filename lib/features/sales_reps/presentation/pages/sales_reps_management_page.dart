@@ -2,7 +2,6 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/app_constants.dart';
@@ -235,6 +234,47 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
     }
   }
 
+  /// محاولة تسجيل حساب المصادقة في Supabase Auth عبر عميل معزول حتى لا تتأثر جلسة المشرف الحالية
+  Future<String?> _tryProvisionSupabaseAuthAccount({
+    required String username,
+    required String password,
+    required String fullName,
+  }) async {
+    if (!AppConstants.isSupabaseConfigured || password.isEmpty) return null;
+    final cleanUser = username.trim().toLowerCase();
+    if (cleanUser.isEmpty) return null;
+
+    final String emailForAuth =
+        cleanUser.contains('@') ? cleanUser : '$cleanUser@jalap.com';
+    final SupabaseClient isolatedClient = SupabaseClient(
+      AppConstants.supabaseUrl,
+      AppConstants.supabaseAnonKey,
+      authOptions: const AuthClientOptions(
+        authFlowType: AuthFlowType.implicit,
+      ),
+    );
+    try {
+      final response = await isolatedClient.auth.signUp(
+        email: emailForAuth,
+        password: password,
+        data: <String, dynamic>{
+          'full_name': fullName,
+          'role': 'sales_rep',
+        },
+      );
+      if (response.session != null && response.user != null) {
+        return response.user!.id;
+      }
+    } catch (e) {
+      debugPrint('Supabase Auth provisioning info: $e');
+    } finally {
+      try {
+        await isolatedClient.dispose();
+      } catch (_) {}
+    }
+    return null;
+  }
+
   /// تأكيد وحذف المندوب من جدول `users_profiles` وتحديث القائمة فوراً
   Future<void> _confirmAndDeleteRep(UserProfileModel rep) async {
     final bool? confirmed = await showDialog<bool>(
@@ -292,6 +332,12 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
           _salesReps = _salesReps.where((r) => r.id != rep.id).toList();
         });
       }
+
+      await OfflineSyncService.instance.removeRepCredentials(
+        repId: rep.id,
+        username: rep.username,
+        reprsCode: rep.reprsCode,
+      );
 
       await AuditLogService.instance.logAction(
         userId: 'admin_master',
@@ -436,25 +482,31 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                     'is_active': isActive,
                   }).eq('id', existingRep.id);
 
-                  if (password.isNotEmpty) {
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setString(
-                      'jalap_rep_pwd_${username.toLowerCase()}',
-                      password,
-                    );
-                  }
+                  await OfflineSyncService.instance.saveRepPassword(
+                    repId: targetRepId,
+                    username: username,
+                    password: password,
+                    reprsCode: reprsCode.isNotEmpty ? reprsCode : username,
+                    previousUsername: existingRep.username,
+                  );
                 } else {
-                  final String newRepId = _generateUuidV4();
+                  final String? authProvisionedId =
+                      await _tryProvisionSupabaseAuthAccount(
+                    username: username,
+                    password: password,
+                    fullName: fullName,
+                  );
+                  final String newRepId =
+                      authProvisionedId ?? _generateUuidV4();
                   targetRepId = newRepId;
 
-                  // حفظ كلمة المرور المخصصة للمندوب الجديد
-                  if (password.isNotEmpty) {
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setString(
-                      'jalap_rep_pwd_${username.toLowerCase()}',
-                      password,
-                    );
-                  }
+                  // حفظ وتوحيد كلمة المرور المخصصة للمندوب الجديد
+                  await OfflineSyncService.instance.saveRepPassword(
+                    repId: newRepId,
+                    username: username,
+                    password: password,
+                    reprsCode: reprsCode.isNotEmpty ? reprsCode : username,
+                  );
 
                   // إدراج المندوب مباشرة في جدول users_profiles في Supabase
                   await supabase
@@ -700,6 +752,12 @@ class SalesRepsManagementPageState extends State<SalesRepsManagementPage> {
                             if (!isEditing &&
                                 (val == null || val.trim().length < 6)) {
                               return 'يرجى تعيين كلمة مرور من 6 خانات على الأقل';
+                            }
+                            if (isEditing &&
+                                val != null &&
+                                val.isNotEmpty &&
+                                val.length < 6) {
+                              return 'كلمة المرور يجب أن تتكون من 6 خانات على الأقل';
                             }
                             return null;
                           },

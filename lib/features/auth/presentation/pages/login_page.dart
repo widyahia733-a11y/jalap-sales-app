@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/utils/audit_log_service.dart';
+import '../../../../core/utils/offline_sync_service.dart';
 import '../../../dashboard/presentation/pages/dashboard_page.dart';
 import '../../data/models/user_profile_model.dart';
 
@@ -46,6 +46,9 @@ class _LoginPageState extends State<LoginPage> {
         : normalized;
 
     try {
+      final Map<String, Map<String, dynamic>> repOnyxMeta =
+          await OfflineSyncService.instance.getRepOnyxMetadataMapAsync();
+
       final List<dynamic> rows = await supabase
           .from(AppConstants.tableUsersProfiles)
           .select(
@@ -65,13 +68,25 @@ class _LoginPageState extends State<LoginPage> {
         }
       }
 
-      // 2. مطابقة مباشرة باسم المستخدم أو البريد الإلكتروني المسجل في users_profiles
+      // 2. مطابقة باسم المستخدم أو البريد الإلكتروني أو رمز المندوب (REPRS_CODE)
       if (matchedRow == null) {
         for (final r in rows) {
           if (r is Map<String, dynamic>) {
+            final rowId = r['id']?.toString() ?? '';
             final rowUsername =
                 (r['username']?.toString() ?? '').trim().toLowerCase();
-            if (rowUsername == normalized || rowUsername == usernamePart) {
+            final rowUsernamePart = rowUsername.contains('@')
+                ? rowUsername.split('@').first
+                : rowUsername;
+            final meta = repOnyxMeta[rowId];
+            final rowReprsCode =
+                (meta?['REPRS_CODE']?.toString() ?? '').trim().toLowerCase();
+
+            if (rowUsername == normalized ||
+                rowUsername == usernamePart ||
+                rowUsernamePart == normalized ||
+                rowUsernamePart == usernamePart ||
+                (rowReprsCode.isNotEmpty && rowReprsCode == normalized)) {
               matchedRow = r;
               break;
             }
@@ -103,8 +118,11 @@ class _LoginPageState extends State<LoginPage> {
       }
 
       if (matchedRow != null) {
+        final rowId = matchedRow['id']?.toString() ?? '';
+        final meta = repOnyxMeta[rowId];
         return UserProfileModel.fromJson({
           ...matchedRow,
+          if (meta != null) ...meta,
           'email': identifier.trim(),
         });
       }
@@ -168,24 +186,37 @@ class _LoginPageState extends State<LoginPage> {
         return;
       }
 
-      // 3. التحقق من كلمة المرور للحسابات المسجلة في جدول users_profiles
-      if (!authVerified) {
-        final prefs = await SharedPreferences.getInstance();
-        final customSavedPassword =
-            prefs.getString('jalap_rep_pwd_${userProfile.username.toLowerCase()}') ??
-            prefs.getString('jalap_rep_pwd_$normalizedId');
+      // 3. التحقق الموحد من كلمة المرور لحسابات Supabase Auth و users_profiles
+      final String? customSavedPassword =
+          await OfflineSyncService.instance.getSavedRepPassword(
+        repId: userProfile.id,
+        username: userProfile.username,
+        identifier: identifier,
+        reprsCode: userProfile.effectiveReprsCode,
+      );
 
-        final bool isPasswordValid = customSavedPassword != null
-            ? password == customSavedPassword
-            : password == AppConstants.defaultPassword;
+      final bool isPasswordValid;
+      if (customSavedPassword != null) {
+        // إذا تم تعيين أو تحديث كلمة مرور مخصصة للمندوب فتكون هي المرجع المعتمد
+        isPasswordValid = password == customSavedPassword;
+      } else if (authVerified) {
+        // تم التحقق عبر Supabase Auth مباشرة
+        isPasswordValid = true;
+      } else {
+        isPasswordValid = password == AppConstants.defaultPassword;
+      }
 
-        if (!isPasswordValid) {
-          _showStatusSnackBar(
-            message: 'كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى.',
-            isError: true,
-          );
-          return;
+      if (!isPasswordValid) {
+        if (authVerified) {
+          try {
+            await supabase.auth.signOut();
+          } catch (_) {}
         }
+        _showStatusSnackBar(
+          message: 'كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى.',
+          isError: true,
+        );
+        return;
       }
 
       // 4. التحقق من أن حساب المستخدم أو المندوب نشط ومفعل من قبل الإدارة

@@ -262,8 +262,128 @@ class OfflineSyncService {
     await _prefs!.setString(_keyRepOnyxMeta, jsonEncode(map));
   }
 
+  Future<Map<String, Map<String, dynamic>>> getRepOnyxMetadataMapAsync() async {
+    _prefs ??= await SharedPreferences.getInstance();
+    return getRepOnyxMetadataMap();
+  }
+
   Map<String, Map<String, dynamic>> getRepOnyxMetadataMap() {
     return _readNestedStringMap(_keyRepOnyxMeta);
+  }
+
+  List<String> _buildRepPasswordKeys({
+    String? repId,
+    String? username,
+    String? identifier,
+    String? reprsCode,
+  }) {
+    final Set<String> keys = <String>{};
+
+    void addUsernameVariants(String? raw) {
+      final clean = (raw ?? '').trim().toLowerCase();
+      if (clean.isEmpty) return;
+      keys.add('jalap_rep_pwd_$clean');
+      if (clean.contains('@')) {
+        final localPart = clean.split('@').first.trim();
+        if (localPart.isNotEmpty) {
+          keys.add('jalap_rep_pwd_$localPart');
+        }
+      } else {
+        keys.add('jalap_rep_pwd_$clean@jalap.com');
+      }
+    }
+
+    final cleanId = (repId ?? '').trim();
+    if (cleanId.isNotEmpty) {
+      keys.add('jalap_rep_pwd_id_$cleanId');
+    }
+    addUsernameVariants(username);
+    addUsernameVariants(identifier);
+
+    final cleanCode = (reprsCode ?? '').trim().toLowerCase();
+    if (cleanCode.isNotEmpty) {
+      keys.add('jalap_rep_pwd_code_$cleanCode');
+      keys.add('jalap_rep_pwd_$cleanCode');
+    }
+    return keys.toList();
+  }
+
+  /// حفظ وتوحيد كلمة مرور المندوب عبر المعرف واسم المستخدم ورمز المندوب
+  /// مع ترحيل كلمة المرور السابقة تلقائياً إذا تغيّر اسم المستخدم أثناء التعديل بدون إدخال كلمة مرور جديدة.
+  Future<void> saveRepPassword({
+    required String repId,
+    required String username,
+    required String password,
+    String? reprsCode,
+    String? previousUsername,
+  }) async {
+    _prefs ??= await SharedPreferences.getInstance();
+
+    String effectivePassword = password;
+    if (effectivePassword.isEmpty) {
+      effectivePassword = await getSavedRepPassword(
+            repId: repId,
+            username: previousUsername ?? username,
+            reprsCode: reprsCode,
+          ) ??
+          '';
+    }
+    if (effectivePassword.isEmpty) return;
+
+    final keys = _buildRepPasswordKeys(
+      repId: repId,
+      username: username,
+      reprsCode: reprsCode,
+    );
+    for (final key in keys) {
+      await _prefs!.setString(key, effectivePassword);
+    }
+  }
+
+  /// استرجاع كلمة مرور المندوب المحفوظة لأي من مفاتيح الربط المعتمدة
+  Future<String?> getSavedRepPassword({
+    String? repId,
+    String? username,
+    String? identifier,
+    String? reprsCode,
+  }) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    final keys = _buildRepPasswordKeys(
+      repId: repId,
+      username: username,
+      identifier: identifier,
+      reprsCode: reprsCode,
+    );
+    for (final key in keys) {
+      final value = _prefs!.getString(key);
+      if (value != null && value.isNotEmpty) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  /// تنظيف بيانات الاعتماد والبيانات المرجعية المحلية عند حذف المندوب
+  Future<void> removeRepCredentials({
+    required String repId,
+    required String username,
+    String? reprsCode,
+  }) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    final keys = _buildRepPasswordKeys(
+      repId: repId,
+      username: username,
+      reprsCode: reprsCode,
+    );
+    for (final key in keys) {
+      if (_prefs!.containsKey(key)) {
+        await _prefs!.remove(key);
+      }
+    }
+    final meta = getRepOnyxMetadataMap();
+    if (meta.remove(repId.trim()) != null) {
+      await _prefs!.setString(_keyRepOnyxMeta, jsonEncode(meta));
+    }
   }
 
   Future<List<OnyxWarehouseModel>> fetchOnyxWarehouses() async {
