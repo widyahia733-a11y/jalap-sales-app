@@ -20,6 +20,19 @@ class ExcelCellValue {
         isNumeric = true;
 }
 
+/// بيانات ورقة عمل مستقلة داخل ملف Excel (`.xlsx`)
+class ExcelWorksheetData {
+  final String sheetName;
+  final List<List<ExcelCellValue>> rows;
+  final List<double>? columnWidths;
+
+  const ExcelWorksheetData({
+    required this.sheetName,
+    required this.rows,
+    this.columnWidths,
+  });
+}
+
 /// مولّد ومحمّل ملفات Excel (`.xlsx` - Office Open XML) بترميز UTF-8 واتجاه عربي (RTL)
 /// دون الحاجة لأي مكتبات خارجية، مع دعم التنزيل المباشر في المتصفح وحفظ الملف محلياً على سطح المكتب.
 class ExcelExporter {
@@ -30,11 +43,13 @@ class ExcelExporter {
     required String sheetName,
     required List<List<ExcelCellValue>> rows,
     List<double>? columnWidths,
+    List<ExcelWorksheetData>? extraSheets,
   }) async {
     final bytes = buildXlsxBytes(
       sheetName: sheetName,
       rows: rows,
       columnWidths: columnWidths,
+      extraSheets: extraSheets,
     );
     return saveOrDownloadExcelBytes(bytes, fileName);
   }
@@ -43,35 +58,81 @@ class ExcelExporter {
     required String sheetName,
     required List<List<ExcelCellValue>> rows,
     List<double>? columnWidths,
+    List<ExcelWorksheetData>? extraSheets,
   }) {
-    final safeSheetName = _escapeXml(_sanitizeXmlText(sheetName));
+    final List<ExcelWorksheetData> sheets = <ExcelWorksheetData>[
+      ExcelWorksheetData(
+        sheetName: sheetName,
+        rows: rows,
+        columnWidths: columnWidths,
+      ),
+      if (extraSheets != null) ...extraSheets,
+    ];
 
-    const contentTypesXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-</Types>''';
+    final List<String> sanitizedNames = _uniqueSheetNames(
+      sheets.map((s) => s.sheetName).toList(),
+    );
+
+    final contentTypesBuffer = StringBuffer()
+      ..write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+      ..write(
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+      )
+      ..write(
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+      )
+      ..write('<Default Extension="xml" ContentType="application/xml"/>')
+      ..write(
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+      );
+    for (int i = 0; i < sheets.length; i++) {
+      contentTypesBuffer.write(
+        '<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>',
+      );
+    }
+    contentTypesBuffer
+      ..write(
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+      )
+      ..write('</Types>');
 
     const rootRelsXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>''';
 
-    const workbookRelsXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>''';
+    final workbookRelsBuffer = StringBuffer()
+      ..write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+      ..write(
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+      );
+    for (int i = 0; i < sheets.length; i++) {
+      final numId = i + 1;
+      workbookRelsBuffer.write(
+        '<Relationship Id="rId$numId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet$numId.xml"/>',
+      );
+    }
+    final stylesRelId = sheets.length + 1;
+    workbookRelsBuffer
+      ..write(
+        '<Relationship Id="rId$stylesRelId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>',
+      )
+      ..write('</Relationships>');
 
-    final workbookXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="$safeSheetName" sheetId="1" r:id="rId1"/>
-  </sheets>
-</workbook>''';
+    final workbookBuffer = StringBuffer()
+      ..write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+      ..write(
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+      )
+      ..write('<sheets>');
+    for (int i = 0; i < sheets.length; i++) {
+      final numId = i + 1;
+      final safeName = _escapeXml(sanitizedNames[i]);
+      workbookBuffer.write(
+        '<sheet name="$safeName" sheetId="$numId" r:id="rId$numId"/>',
+      );
+    }
+    workbookBuffer.write('</sheets></workbook>');
 
     const stylesXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -106,6 +167,33 @@ class ExcelExporter {
   </cellXfs>
 </styleSheet>''';
 
+    final files = <String, Uint8List>{
+      '[Content_Types].xml':
+          Uint8List.fromList(utf8.encode(contentTypesBuffer.toString())),
+      '_rels/.rels': Uint8List.fromList(utf8.encode(rootRelsXml)),
+      'xl/_rels/workbook.xml.rels':
+          Uint8List.fromList(utf8.encode(workbookRelsBuffer.toString())),
+      'xl/workbook.xml':
+          Uint8List.fromList(utf8.encode(workbookBuffer.toString())),
+      'xl/styles.xml': Uint8List.fromList(utf8.encode(stylesXml)),
+    };
+
+    for (int i = 0; i < sheets.length; i++) {
+      final sheetXml = _buildWorksheetXml(
+        rows: sheets[i].rows,
+        columnWidths: sheets[i].columnWidths,
+      );
+      files['xl/worksheets/sheet${i + 1}.xml'] =
+          Uint8List.fromList(utf8.encode(sheetXml));
+    }
+
+    return _buildZipStore(files);
+  }
+
+  static String _buildWorksheetXml({
+    required List<List<ExcelCellValue>> rows,
+    List<double>? columnWidths,
+  }) {
     final sheetBuffer = StringBuffer();
     sheetBuffer.write(
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -146,19 +234,37 @@ class ExcelExporter {
       sheetBuffer.write('</row>');
     }
     sheetBuffer.write('</sheetData></worksheet>');
+    return sheetBuffer.toString();
+  }
 
-    final files = <String, Uint8List>{
-      '[Content_Types].xml': Uint8List.fromList(utf8.encode(contentTypesXml)),
-      '_rels/.rels': Uint8List.fromList(utf8.encode(rootRelsXml)),
-      'xl/_rels/workbook.xml.rels':
-          Uint8List.fromList(utf8.encode(workbookRelsXml)),
-      'xl/workbook.xml': Uint8List.fromList(utf8.encode(workbookXml)),
-      'xl/styles.xml': Uint8List.fromList(utf8.encode(stylesXml)),
-      'xl/worksheets/sheet1.xml':
-          Uint8List.fromList(utf8.encode(sheetBuffer.toString())),
-    };
-
-    return _buildZipStore(files);
+  static List<String> _uniqueSheetNames(List<String> rawNames) {
+    final List<String> result = <String>[];
+    final Set<String> usedLower = <String>{};
+    for (int i = 0; i < rawNames.length; i++) {
+      String cleaned = _sanitizeXmlText(rawNames[i])
+          .replaceAll(RegExp(r'[\\\/\?\*\[\]\:]'), ' ')
+          .trim();
+      if (cleaned.isEmpty) {
+        cleaned = 'Sheet${i + 1}';
+      }
+      if (cleaned.length > 31) {
+        cleaned = cleaned.substring(0, 31).trim();
+      }
+      String candidate = cleaned;
+      int suffix = 2;
+      while (usedLower.contains(candidate.toLowerCase())) {
+        final tag = ' ($suffix)';
+        final maxBase = 31 - tag.length;
+        final base = cleaned.length > maxBase
+            ? cleaned.substring(0, maxBase).trim()
+            : cleaned;
+        candidate = '$base$tag';
+        suffix++;
+      }
+      usedLower.add(candidate.toLowerCase());
+      result.add(candidate);
+    }
+    return result;
   }
 
   static String _columnLetters(int zeroBasedCol) {

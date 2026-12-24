@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../core/constants/al_rabie_catalog.dart';
 import '../../../../core/constants/app_constants.dart';
+import '../../../../core/models/audit_batch_model.dart';
 import '../../../../core/models/onyx_models.dart';
 import '../../../../core/utils/audit_log_service.dart';
 import '../../../../core/utils/offline_sync_service.dart';
+import '../../../../core/widgets/flexible_batch_date_picker.dart';
 import '../../../../core/widgets/quantity_calculator_sheet.dart';
 import '../../../auth/data/models/user_profile_model.dart';
 
@@ -59,13 +60,10 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     return text.isEmpty ? 'عميل عام (بدون تحديد)' : text;
   }
 
-  // بيانات جرد المخزون (كرتون + عبوة لكل صنف)
-  final Map<String, int> _auditCartons = <String, int>{};
-  final Map<String, int> _auditPacks = <String, int>{};
-  final Map<String, TextEditingController> _auditCartonControllers =
-      <String, TextEditingController>{};
-  final Map<String, TextEditingController> _auditPackControllers =
-      <String, TextEditingController>{};
+  // بيانات جرد المخزون متعددة التواريخ والدفعات لكل (منفذ + صنف)
+  final Map<String, List<AuditProductBatch>> _auditBatchesByGroup =
+      <String, List<AuditProductBatch>>{};
+  int _batchIdSequence = 0;
 
   // بيانات طلب البضاعة السريع للفرع (كمية الكراتين المطلوبة لكل صنف)
   final Map<String, int> _orderCartons = <String, int>{};
@@ -88,17 +86,25 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     ).wCode;
     // 1. تحميل فوري ومضمون (Local-First) لجميع الأصناف الـ 62 من AlRabieCatalog.items بكميات افتراضية (0)
     for (final item in _catalogProducts) {
-      _auditCartons[item.id] = 0;
-      _auditPacks[item.id] = 0;
-      _auditCartonControllers[item.id] = TextEditingController(text: '0');
-      _auditPackControllers[item.id] = TextEditingController(text: '0');
-
       _orderCartons[item.id] = 0;
       _orderCartonControllers[item.id] = TextEditingController(text: '0');
     }
 
-    // 2. دمج أي كميات مخزنة محلياً أو في Supabase حسب رقم الصنف (SKU) دون حجب أو مسح القائمة أبداً
+    // 2. استرجاع الدفعات المحفوظة محلياً لكل (منفذ + صنف) وجلب المخازن وعملاء الفرع دون مسح الدفعات السابقة
+    _loadCachedBatchesLocally();
     _mergeStockQuantitiesBySku();
+  }
+
+  void _loadCachedBatchesLocally() {
+    final rawBatches = _offlineSync.getCachedAuditBatches();
+    _auditBatchesByGroup.clear();
+    for (final raw in rawBatches) {
+      final batch = AuditProductBatch.fromJson(raw);
+      if (batch.productId.isEmpty) continue;
+      _auditBatchesByGroup
+          .putIfAbsent(batch.groupKey, () => <AuditProductBatch>[])
+          .add(batch);
+    }
   }
 
   Future<void> _mergeStockQuantitiesBySku() async {
@@ -123,58 +129,6 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
       if (mounted && branchCusts.isNotEmpty) {
         setState(() => _branchCustomers = branchCusts);
       }
-
-      final cachedAudits = _offlineSync.getCachedInventoryAudits();
-      if (cachedAudits.isNotEmpty) {
-        cachedAudits.forEach((key, data) {
-          final matched = AlRabieCatalog.findBySkuOrId(
-            data['sku']?.toString() ?? data['product_id']?.toString() ?? key,
-          );
-          if (matched != null) {
-            final cartons =
-                ((data['carton_qty'] ?? data['carton_count']) as num?)
-                        ?.toInt() ??
-                    0;
-            final packs =
-                ((data['pack_qty'] ?? data['pack_count']) as num?)?.toInt() ??
-                    0;
-            if (cartons > 0 || packs > 0) {
-              _setAuditCarton(matched.id, cartons);
-              _setAuditPack(matched.id, packs);
-            }
-          }
-        });
-      }
-
-      if (AppConstants.isSupabaseConfigured) {
-        final rows = await Supabase.instance.client
-            .from(AppConstants.tableInventoryAudits)
-            .select()
-            .limit(100);
-        if (!mounted) return;
-        for (final raw in rows) {
-          if (raw is Map) {
-            final matched = AlRabieCatalog.findBySkuOrId(
-              raw['sku']?.toString() ??
-                  raw['item_code']?.toString() ??
-                  raw['product_id']?.toString(),
-            );
-            if (matched != null) {
-              final cartons =
-                  ((raw['carton_qty'] ?? raw['carton_count']) as num?)
-                          ?.toInt() ??
-                      0;
-              final packs =
-                  ((raw['pack_qty'] ?? raw['pack_count']) as num?)?.toInt() ??
-                      0;
-              if (cartons > 0 || packs > 0) {
-                _setAuditCarton(matched.id, cartons);
-                _setAuditPack(matched.id, packs);
-              }
-            }
-          }
-        }
-      }
     } catch (e) {
       debugPrint('Local-first catalog active (remote merge skipped): $e');
     }
@@ -185,12 +139,6 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     _customerController.dispose();
     _searchController.dispose();
     _orderNotesController.dispose();
-    for (final c in _auditCartonControllers.values) {
-      c.dispose();
-    }
-    for (final c in _auditPackControllers.values) {
-      c.dispose();
-    }
     for (final c in _orderCartonControllers.values) {
       c.dispose();
     }
@@ -213,32 +161,163 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     }).toList();
   }
 
-  void _setAuditCarton(String productId, int newValue) {
-    final clamped = newValue.clamp(0, 99999);
-    setState(() {
-      _auditCartons[productId] = clamped;
-    });
-    final ctrl = _auditCartonControllers[productId];
-    if (ctrl != null && ctrl.text != '$clamped') {
-      ctrl.text = '$clamped';
-      ctrl.selection = TextSelection.fromPosition(
-        TextPosition(offset: ctrl.text.length),
-      );
-    }
+  String _nextBatchId(String productId) {
+    _batchIdSequence++;
+    return 'BATCH-$productId-${DateTime.now().millisecondsSinceEpoch}-$_batchIdSequence';
   }
 
-  void _setAuditPack(String productId, int newValue) {
-    final clamped = newValue.clamp(0, 99999);
-    setState(() {
-      _auditPacks[productId] = clamped;
-    });
-    final ctrl = _auditPackControllers[productId];
-    if (ctrl != null && ctrl.text != '$clamped') {
-      ctrl.text = '$clamped';
-      ctrl.selection = TextSelection.fromPosition(
-        TextPosition(offset: ctrl.text.length),
-      );
+  String _groupKeyForProduct(String productId) {
+    return AuditProductBatch.storageGroupKey(
+      _effectiveMerchantName,
+      productId,
+    );
+  }
+
+  List<AuditProductBatch> _batchesForProduct(String productId) {
+    return _auditBatchesByGroup[_groupKeyForProduct(productId)] ??
+        const <AuditProductBatch>[];
+  }
+
+  Future<void> _persistAuditBatches() async {
+    final allSerialized = <Map<String, dynamic>>[];
+    for (final groupList in _auditBatchesByGroup.values) {
+      for (final batch in groupList) {
+        allSerialized.add(batch.toJson());
+      }
     }
+    await _offlineSync.saveAuditBatches(allSerialized);
+  }
+
+  AuditProductBatch _newEmptyBatch(AlRabieProduct product) {
+    final selectedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
+      wCode: _selectedWarehouseCode,
+      branchNumber: widget.userProfile.branchNumber,
+      branchName: widget.userProfile.branchId,
+      warehouses: _warehouses,
+    );
+    return AuditProductBatch(
+      id: _nextBatchId(product.id),
+      outletName: _effectiveMerchantName,
+      wCode: selectedWh.wCode,
+      wName: selectedWh.wName,
+      productId: product.id,
+      productCode: product.code,
+      productName: product.name,
+      cartonQty: 0,
+      packQty: 0,
+      batchDate: null,
+      updatedAt: DateTime.now(),
+      isSubmitted: false,
+    );
+  }
+
+  void _updateOrCreateBatchQty(
+    AlRabieProduct product, {
+    int? batchIndex,
+    int? newCartons,
+    int? newPacks,
+  }) {
+    final key = _groupKeyForProduct(product.id);
+    final currentList = List<AuditProductBatch>.from(
+      _auditBatchesByGroup[key] ?? const <AuditProductBatch>[],
+    );
+    final idx = batchIndex ?? 0;
+
+    while (currentList.length <= idx) {
+      currentList.add(_newEmptyBatch(product));
+    }
+
+    final target = currentList[idx];
+    final nextCartons =
+        (newCartons ?? target.cartonQty).clamp(0, 99999);
+    final nextPacks = (newPacks ?? target.packQty).clamp(0, 99999);
+
+    currentList[idx] = target.copyWith(
+      outletName: _effectiveMerchantName,
+      cartonQty: nextCartons,
+      packQty: nextPacks,
+      updatedAt: DateTime.now(),
+      isSubmitted: false,
+    );
+
+    setState(() {
+      _auditBatchesByGroup[key] = currentList;
+    });
+    _persistAuditBatches();
+  }
+
+  Future<void> _pickDateForBatch(
+    AlRabieProduct product, {
+    int batchIndex = 0,
+  }) async {
+    final key = _groupKeyForProduct(product.id);
+    final existingList = _auditBatchesByGroup[key] ?? const <AuditProductBatch>[];
+    final DateTime? initialDate =
+        batchIndex < existingList.length ? existingList[batchIndex].batchDate : null;
+
+    final result = await showFlexibleBatchDatePicker(
+      context: context,
+      initialDate: initialDate,
+      productName: product.name,
+      productCode: product.code,
+      batchNumber: existingList.length > 1 ? batchIndex + 1 : null,
+    );
+    if (result == null || !mounted) return;
+
+    final currentList = List<AuditProductBatch>.from(
+      _auditBatchesByGroup[key] ?? const <AuditProductBatch>[],
+    );
+    while (currentList.length <= batchIndex) {
+      currentList.add(_newEmptyBatch(product));
+    }
+
+    final target = currentList[batchIndex];
+    currentList[batchIndex] = target.copyWith(
+      outletName: _effectiveMerchantName,
+      batchDate: result.date,
+      clearBatchDate: result.cleared,
+      updatedAt: DateTime.now(),
+      isSubmitted: false,
+    );
+
+    setState(() {
+      _auditBatchesByGroup[key] = currentList;
+    });
+    await _persistAuditBatches();
+  }
+
+  void _addBatchRowForProduct(AlRabieProduct product) {
+    final key = _groupKeyForProduct(product.id);
+    final currentList = List<AuditProductBatch>.from(
+      _auditBatchesByGroup[key] ?? const <AuditProductBatch>[],
+    );
+    if (currentList.isEmpty) {
+      currentList.add(_newEmptyBatch(product));
+    }
+    currentList.add(_newEmptyBatch(product));
+
+    setState(() {
+      _auditBatchesByGroup[key] = currentList;
+    });
+    _persistAuditBatches();
+  }
+
+  void _removeBatchRowForProduct(AlRabieProduct product, int batchIndex) {
+    final key = _groupKeyForProduct(product.id);
+    final currentList = List<AuditProductBatch>.from(
+      _auditBatchesByGroup[key] ?? const <AuditProductBatch>[],
+    );
+    if (batchIndex < 0 || batchIndex >= currentList.length) return;
+
+    currentList.removeAt(batchIndex);
+    setState(() {
+      if (currentList.isEmpty) {
+        _auditBatchesByGroup.remove(key);
+      } else {
+        _auditBatchesByGroup[key] = currentList;
+      }
+    });
+    _persistAuditBatches();
   }
 
   void _setOrderCarton(String productId, int newValue) {
@@ -258,18 +337,45 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
   int get _auditedItemsCount {
     int count = 0;
     for (final p in _catalogProducts) {
-      if ((_auditCartons[p.id] ?? 0) > 0 || (_auditPacks[p.id] ?? 0) > 0) {
+      final batches = _batchesForProduct(p.id);
+      if (batches.any((b) => b.hasQuantity)) {
         count++;
       }
     }
     return count;
   }
 
-  int get _totalAuditCartons =>
-      _auditCartons.values.fold<int>(0, (sum, v) => sum + v);
+  int get _totalAuditCartons {
+    int sum = 0;
+    for (final p in _catalogProducts) {
+      for (final b in _batchesForProduct(p.id)) {
+        sum += b.cartonQty;
+      }
+    }
+    return sum;
+  }
 
-  int get _totalAuditPacks =>
-      _auditPacks.values.fold<int>(0, (sum, v) => sum + v);
+  int get _totalAuditPacks {
+    int sum = 0;
+    for (final p in _catalogProducts) {
+      for (final b in _batchesForProduct(p.id)) {
+        sum += b.packQty;
+      }
+    }
+    return sum;
+  }
+
+  List<AuditProductBatch> get _pendingSubmitBatchesForCurrentOutlet {
+    final List<AuditProductBatch> pending = <AuditProductBatch>[];
+    for (final p in _catalogProducts) {
+      for (final b in _batchesForProduct(p.id)) {
+        if (!b.isSubmitted && b.hasQuantity) {
+          pending.add(b);
+        }
+      }
+    }
+    return pending;
+  }
 
   int get _totalOrderCartons =>
       _orderCartons.values.fold<int>(0, (sum, v) => sum + v);
@@ -288,7 +394,7 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     return total;
   }
 
-  /// إرسال الجرد الأسبوعي للمشرف (يحفظ محلياً ويرفع لـ Supabase / Sync Queue)
+  /// إرسال الجرد الأسبوعي للمشرف (يحفظ كل دفعة وتاريخ بشكل مستقل محلياً ويرفعها لـ Supabase / Sync Queue)
   Future<void> _submitInventoryToSupervisor() async {
     FocusScope.of(context).unfocus();
 
@@ -303,6 +409,26 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
               textDirection: TextDirection.rtl,
               child: Text(
                 'يرجى إدخال كمية صنف واحد على الأقل قبل إرسال الجرد للمشرف.',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        );
+      return;
+    }
+
+    final pendingBatches = _pendingSubmitBatchesForCurrentOutlet;
+    if (pendingBatches.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: AppConstants.deepNavyBlue,
+            content: Directionality(
+              textDirection: TextDirection.rtl,
+              child: Text(
+                'جميع الدفعات الحالية مرسلة ومحفوظة بالفعل. أضف دفعة/تاريخاً جديداً للإرسال.',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
@@ -342,34 +468,51 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         warehouses: _warehouses,
       );
 
+      final Set<String> submittedBatchIds = <String>{};
+      int sentCartons = 0;
+      int sentPacks = 0;
+
       for (final product in _catalogProducts) {
-        final cartons = _auditCartons[product.id] ?? 0;
-        final packs = _auditPacks[product.id] ?? 0;
-        if (cartons > 0 || packs > 0) {
-          final entryMap = <String, dynamic>{
-            'product_id': product.id,
-            'sku': product.code,
-            'product_name': product.name,
-            'category': product.category,
-            'carton_qty': cartons,
-            'pack_qty': packs,
-            'carton_count': cartons,
-            'pack_count': packs,
-            'damaged_qty': 0,
-            'returned_qty': 0,
-            'w_code': selectedWh.wCode,
-            'w_name': selectedWh.wName,
-            'W_CODE': selectedWh.wCode,
-            'W_NAME': selectedWh.wName,
-            'notes':
-                'جرد ميداني مرسل للمشرف ($batchRef) - المخزن: ${selectedWh.wCode} - التاجر: $_effectiveMerchantName - [${product.code}] ${product.name}',
-            'audited_at': now.toIso8601String(),
-          };
-          localAuditCache[product.id] = entryMap;
+        final productBatches = _batchesForProduct(product.id);
+        final toSubmit = productBatches
+            .where((b) => !b.isSubmitted && b.hasQuantity)
+            .toList();
+        if (toSubmit.isEmpty) continue;
+
+        final totalProductCartons =
+            productBatches.fold<int>(0, (s, b) => s + b.cartonQty);
+        final totalProductPacks =
+            productBatches.fold<int>(0, (s, b) => s + b.packQty);
+
+        localAuditCache[product.id] = <String, dynamic>{
+          'product_id': product.id,
+          'sku': product.code,
+          'product_name': product.name,
+          'category': product.category,
+          'carton_qty': totalProductCartons,
+          'pack_qty': totalProductPacks,
+          'carton_count': totalProductCartons,
+          'pack_count': totalProductPacks,
+          'damaged_qty': 0,
+          'returned_qty': 0,
+          'w_code': selectedWh.wCode,
+          'w_name': selectedWh.wName,
+          'W_CODE': selectedWh.wCode,
+          'W_NAME': selectedWh.wName,
+          'notes':
+              'جرد ميداني مرسل للمشرف ($batchRef) - المخزن: ${selectedWh.wCode} - التاجر: $_effectiveMerchantName - [${product.code}] ${product.name}',
+          'audited_at': now.toIso8601String(),
+        };
+
+        for (final batch in toSubmit) {
+          sentCartons += batch.cartonQty;
+          sentPacks += batch.packQty;
 
           await _offlineSync.appendReportRecord(<String, dynamic>{
             'record_type': 'audit',
             'reference_no': batchRef,
+            'batch_id': batch.id,
+            if (batch.batchDateIso != null) 'batch_date': batch.batchDateIso,
             'rep_id': widget.userProfile.id,
             'rep_name': widget.userProfile.fullName,
             'rep_username': widget.userProfile.username,
@@ -381,8 +524,8 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
             'product_name': product.name,
             'category': product.category,
             'image_asset': product.imageAsset,
-            'carton_qty': cartons,
-            'pack_qty': packs,
+            'carton_qty': batch.cartonQty,
+            'pack_qty': batch.packQty,
             'w_code': selectedWh.wCode,
             'w_name': selectedWh.wName,
             'W_CODE': selectedWh.wCode,
@@ -397,16 +540,36 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
               if (resolvedCustomerId != null)
                 'customer_id': resolvedCustomerId,
               'product_id': product.id,
-              'stock_qty': cartons,
-              'carton_qty': cartons,
-              'pack_qty': packs,
+              'stock_qty': batch.cartonQty,
+              'carton_qty': batch.cartonQty,
+              'pack_qty': batch.packQty,
+              if (batch.batchDateIso != null) 'batch_date': batch.batchDateIso,
+              'batch_id': batch.id,
               'rep_id': widget.userProfile.id,
               'audited_by': widget.userProfile.id,
               'audit_date': now.toIso8601String(),
             },
           );
+          submittedBatchIds.add(batch.id);
         }
       }
+
+      // تحديث حالة الدفعات المرسلة دون حذف أي دفعة أو تاريخ سابق
+      for (final key in _auditBatchesByGroup.keys.toList()) {
+        final list = _auditBatchesByGroup[key]!;
+        _auditBatchesByGroup[key] = list
+            .map(
+              (b) => submittedBatchIds.contains(b.id)
+                  ? b.copyWith(
+                      isSubmitted: true,
+                      wCode: selectedWh.wCode,
+                      wName: selectedWh.wName,
+                    )
+                  : b,
+            )
+            .toList();
+      }
+      await _persistAuditBatches();
 
       await AuditLogService.instance.logAction(
         userId: widget.userProfile.id,
@@ -416,13 +579,13 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
         actionType: 'submit_inventory_audit',
         targetEntity: batchRef,
         details:
-            'إرسال جرد مخزون للمشرف ($_auditedItemsCount أصناف • $_totalAuditCartons كرتون) - المخزن: ${selectedWh.wCode} - العميل: $_effectiveMerchantName',
+            'إرسال جرد مخزون للمشرف (${submittedBatchIds.length} دفعة • $sentCartons كرتون • $sentPacks عبوة) - المخزن: ${selectedWh.wCode} - العميل: $_effectiveMerchantName',
       );
 
       await _offlineSync.cacheInventoryAudits(localAuditCache);
 
       final summaryText =
-          'تم إرسال الجرد ($batchRef) للمشرف بنجاح • العميل: $_effectiveMerchantName • الأصناف المجرودة: $_auditedItemsCount / ${_catalogProducts.length} ($_totalAuditCartons كرتون و $_totalAuditPacks عبوة)';
+          'تم إرسال الجرد ($batchRef) بنجاح • العميل: $_effectiveMerchantName • الدفعات المرسلة: ${submittedBatchIds.length} ($sentCartons كرتون و $sentPacks عبوة)';
 
       if (mounted) {
         setState(() {
@@ -656,12 +819,18 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
   void _resetCurrentAuditQuantities() {
     setState(() {
       for (final p in _catalogProducts) {
-        _auditCartons[p.id] = 0;
-        _auditPacks[p.id] = 0;
-        _auditCartonControllers[p.id]?.text = '0';
-        _auditPackControllers[p.id]?.text = '0';
+        final key = _groupKeyForProduct(p.id);
+        final list = _auditBatchesByGroup[key];
+        if (list == null) continue;
+        final keptSubmitted = list.where((b) => b.isSubmitted).toList();
+        if (keptSubmitted.isEmpty) {
+          _auditBatchesByGroup.remove(key);
+        } else {
+          _auditBatchesByGroup[key] = keptSubmitted;
+        }
       }
     });
+    _persistAuditBatches();
   }
 
   @override
@@ -1053,7 +1222,7 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
     );
   }
 
-  /// قائمة جرد أصناف الربيع مع الصورة الرسمية وأزرار (+ / -) أو الإدخال الرقمي المباشر
+  /// قائمة جرد أصناف الربيع مع الصورة الرسمية وإدخال الكمية السريع والدفعات متعددة التواريخ لكل منفذ
   Widget _buildInventoryAuditList(List<AlRabieProduct> products) {
     if (products.isEmpty) {
       return const Center(
@@ -1067,9 +1236,13 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
       itemCount: products.length,
       itemBuilder: (context, index) {
         final product = products[index];
-        final cartons = _auditCartons[product.id] ?? 0;
-        final packs = _auditPacks[product.id] ?? 0;
-        final isEntered = cartons > 0 || packs > 0;
+        final batches = _batchesForProduct(product.id);
+        final totalCartons =
+            batches.fold<int>(0, (sum, b) => sum + b.cartonQty);
+        final totalPacks = batches.fold<int>(0, (sum, b) => sum + b.packQty);
+        final isEntered = totalCartons > 0 || totalPacks > 0;
+        final hasMultipleBatches = batches.length > 1;
+        final primaryBatch = batches.isNotEmpty ? batches.first : null;
 
         return Card(
           margin: const EdgeInsets.only(bottom: 10),
@@ -1131,9 +1304,11 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
                                     color: AppConstants.softRoyalGold,
                                     borderRadius: BorderRadius.circular(10),
                                   ),
-                                  child: const Text(
-                                    'مجرود',
-                                    style: TextStyle(
+                                  child: Text(
+                                    hasMultipleBatches
+                                        ? '${batches.length} دفعات • $totalCartons كرتون'
+                                        : 'مجرود',
+                                    style: const TextStyle(
                                       fontSize: 10.5,
                                       fontWeight: FontWeight.bold,
                                       color: AppConstants.deepNavyBlue,
@@ -1166,37 +1341,134 @@ class _SalesRepFieldPageState extends State<SalesRepFieldPage> {
                   ],
                 ),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: InteractiveQuantityCalculatorBox(
-                        label: 'كرتون',
-                        value: cartons,
-                        productName: product.name,
-                        productCode: product.code,
-                        imageAsset: product.imageAsset,
-                        category: product.category,
-                        primaryColor: AppConstants.deepNavyBlue,
-                        onQuantitySaved: (val) =>
-                            _setAuditCarton(product.id, val),
+                if (!hasMultipleBatches) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InteractiveQuantityCalculatorBox(
+                          label: 'كرتون',
+                          value: primaryBatch?.cartonQty ?? 0,
+                          productName: product.name,
+                          productCode: product.code,
+                          imageAsset: product.imageAsset,
+                          category: product.category,
+                          primaryColor: AppConstants.deepNavyBlue,
+                          onQuantitySaved: (val) => _updateOrCreateBatchQty(
+                            product,
+                            batchIndex: 0,
+                            newCartons: val,
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: InteractiveQuantityCalculatorBox(
-                        label: 'عبوة (فرط)',
-                        value: packs,
-                        productName: product.name,
-                        productCode: product.code,
-                        imageAsset: product.imageAsset,
-                        category: product.category,
-                        primaryColor: Colors.blueGrey.shade800,
-                        onQuantitySaved: (val) =>
-                            _setAuditPack(product.id, val),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: InteractiveQuantityCalculatorBox(
+                          label: 'عبوة (فرط)',
+                          value: primaryBatch?.packQty ?? 0,
+                          productName: product.name,
+                          productCode: product.code,
+                          imageAsset: product.imageAsset,
+                          category: product.category,
+                          primaryColor: Colors.blueGrey.shade800,
+                          onQuantitySaved: (val) => _updateOrCreateBatchQty(
+                            product,
+                            batchIndex: 0,
+                            newPacks: val,
+                          ),
+                        ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _BatchDateSelectorButton(
+                          batchDate: primaryBatch?.batchDate,
+                          isSubmitted: primaryBatch?.isSubmitted ?? false,
+                          onTap: () => _pickDateForBatch(
+                            product,
+                            batchIndex: 0,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => _addBatchRowForProduct(product),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppConstants.deepNavyBlue,
+                          backgroundColor: AppConstants.softRoyalGold,
+                          side: const BorderSide(color: AppConstants.royalGold),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                        ),
+                        icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
+                        label: const Text(
+                          'إضافة دفعة/تاريخ',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  for (int bIdx = 0; bIdx < batches.length; bIdx++) ...[
+                    _AuditBatchRowCard(
+                      batchNumber: bIdx + 1,
+                      batch: batches[bIdx],
+                      product: product,
+                      onPickDate: () => _pickDateForBatch(
+                        product,
+                        batchIndex: bIdx,
+                      ),
+                      onCartonsChanged: (val) => _updateOrCreateBatchQty(
+                        product,
+                        batchIndex: bIdx,
+                        newCartons: val,
+                      ),
+                      onPacksChanged: (val) => _updateOrCreateBatchQty(
+                        product,
+                        batchIndex: bIdx,
+                        newPacks: val,
+                      ),
+                      onRemove: () => _removeBatchRowForProduct(product, bIdx),
                     ),
+                    const SizedBox(height: 8),
                   ],
-                ),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _addBatchRowForProduct(product),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppConstants.deepNavyBlue,
+                        backgroundColor: AppConstants.softRoyalGold,
+                        side: const BorderSide(color: AppConstants.royalGold),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                      ),
+                      icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
+                      label: const Text(
+                        'إضافة دفعة بتاريخ آخر',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1711,6 +1983,205 @@ class _DirectNumericStepper extends StatelessWidget {
                 color: Colors.white,
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// زر اختيار التاريخ الحر لدفعة الصنف
+class _BatchDateSelectorButton extends StatelessWidget {
+  final DateTime? batchDate;
+  final bool isSubmitted;
+  final VoidCallback onTap;
+
+  const _BatchDateSelectorButton({
+    required this.batchDate,
+    required this.isSubmitted,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bool hasDate = batchDate != null;
+    final String dateText =
+        hasDate ? formatBatchDateSlash(batchDate!) : 'تحديد تاريخ الصنف';
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(11),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: hasDate
+              ? AppConstants.deepNavyBlue.withOpacity(0.06)
+              : AppConstants.cleanLightGrey,
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: hasDate ? AppConstants.deepNavyBlue : Colors.grey.shade300,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              hasDate ? Icons.event_available_rounded : Icons.date_range_rounded,
+              size: 16,
+              color: hasDate ? AppConstants.deepNavyBlue : Colors.black54,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                dateText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textDirection: hasDate ? TextDirection.ltr : TextDirection.rtl,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: hasDate ? FontWeight.w900 : FontWeight.w700,
+                  color: hasDate ? AppConstants.deepNavyBlue : Colors.black54,
+                ),
+              ),
+            ),
+            if (isSubmitted) ...[
+              const SizedBox(width: 6),
+              Icon(
+                Icons.check_circle_rounded,
+                size: 14,
+                color: Colors.green.shade700,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// بطاقة دفعة مستقلة داخل بطاقة الصنف (تاريخ حر + كمية كرتون وعبوة + حذف)
+class _AuditBatchRowCard extends StatelessWidget {
+  final int batchNumber;
+  final AuditProductBatch batch;
+  final AlRabieProduct product;
+  final VoidCallback onPickDate;
+  final ValueChanged<int> onCartonsChanged;
+  final ValueChanged<int> onPacksChanged;
+  final VoidCallback onRemove;
+
+  const _AuditBatchRowCard({
+    required this.batchNumber,
+    required this.batch,
+    required this.product,
+    required this.onPickDate,
+    required this.onCartonsChanged,
+    required this.onPacksChanged,
+    required this.onRemove,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: AppConstants.cleanLightGrey,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(
+          color: batch.isSubmitted
+              ? Colors.green.shade300
+              : (batch.hasQuantity ? AppConstants.royalGold : Colors.grey.shade300),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppConstants.deepNavyBlue,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  'دفعة $batchNumber',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w900,
+                    color: AppConstants.royalGold,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _BatchDateSelectorButton(
+                  batchDate: batch.batchDate,
+                  isSubmitted: batch.isSubmitted,
+                  onTap: onPickDate,
+                ),
+              ),
+              const SizedBox(width: 4),
+              if (batch.isSubmitted)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.green.shade50,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: Colors.green.shade300),
+                  ),
+                  child: Text(
+                    'مرسلة',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.green.shade800,
+                    ),
+                  ),
+                ),
+              IconButton(
+                tooltip: 'حذف الدفعة',
+                visualDensity: VisualDensity.compact,
+                onPressed: onRemove,
+                icon: Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: Colors.red.shade700,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: InteractiveQuantityCalculatorBox(
+                  label: 'كرتون',
+                  value: batch.cartonQty,
+                  productName: product.name,
+                  productCode: product.code,
+                  imageAsset: product.imageAsset,
+                  category: product.category,
+                  primaryColor: AppConstants.deepNavyBlue,
+                  onQuantitySaved: onCartonsChanged,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: InteractiveQuantityCalculatorBox(
+                  label: 'عبوة (فرط)',
+                  value: batch.packQty,
+                  productName: product.name,
+                  productCode: product.code,
+                  imageAsset: product.imageAsset,
+                  category: product.category,
+                  primaryColor: Colors.blueGrey.shade800,
+                  onQuantitySaved: onPacksChanged,
+                ),
+              ),
+            ],
           ),
         ],
       ),

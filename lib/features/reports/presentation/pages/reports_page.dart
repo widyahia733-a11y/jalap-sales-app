@@ -29,6 +29,9 @@ class FieldReportRecord {
   final DateTime timestamp;
   final String wCode;
   final String wName;
+  final int packQty;
+  final DateTime? batchDate;
+  final String batchId;
 
   const FieldReportRecord({
     required this.id,
@@ -48,7 +51,42 @@ class FieldReportRecord {
     required this.timestamp,
     this.wCode = '',
     this.wName = '',
+    this.packQty = 0,
+    this.batchDate,
+    this.batchId = '',
   });
+
+  FieldReportRecord copyWith({
+    String? customerName,
+    String? wCode,
+    String? wName,
+    int? packQty,
+    DateTime? batchDate,
+    String? batchId,
+  }) {
+    return FieldReportRecord(
+      id: id,
+      recordType: recordType,
+      repId: repId,
+      repName: repName,
+      repUsername: repUsername,
+      branchId: branchId,
+      branchName: branchName,
+      customerName: customerName ?? this.customerName,
+      productCode: productCode,
+      productName: productName,
+      category: category,
+      imageAsset: imageAsset,
+      cartonQty: cartonQty,
+      status: status,
+      timestamp: timestamp,
+      wCode: wCode ?? this.wCode,
+      wName: wName ?? this.wName,
+      packQty: packQty ?? this.packQty,
+      batchDate: batchDate ?? this.batchDate,
+      batchId: batchId ?? this.batchId,
+    );
+  }
 
   bool get isAudit => recordType == 'audit';
   bool get isOrder => recordType == 'order';
@@ -119,7 +157,8 @@ class _ReportsPageState extends State<ReportsPage> {
 
     try {
       if (AppConstants.isSupabaseConfigured) {
-        final supabase = Supabase.instance.client;
+        try {
+          final supabase = Supabase.instance.client;
 
         // 1. جلب الفروع الـ 7 الرسمية
         try {
@@ -338,31 +377,67 @@ class _ReportsPageState extends State<ReportsPage> {
         } catch (e) {
           debugPrint('Reports orders fetch info: $e');
         }
+        } catch (e) {
+          debugPrint('Reports Supabase client info: $e');
+        }
       }
 
-      // 6. دمج أي سجلات محلية حديثة من الكاش المحلي لمنع فقدان أي حركة ميدانية
+      // 6. دمج أي سجلات محلية حديثة من الكاش المحلي بآلية مطابقة 1-إلى-1 لحفظ التواريخ المتعددة دون فقدان أو تكرار
       final localRecords = _offlineSync.getCachedReportRecords();
+      final Set<int> matchedCombinedIndices = <int>{};
       for (final local in localRecords) {
         final dt = DateTime.tryParse(local['created_at']?.toString() ?? '') ??
             DateTime.now();
         final sku = local['sku']?.toString() ?? '43002001';
         final qty = (local['carton_qty'] as num?)?.toInt() ?? 0;
+        final packQty = (local['pack_qty'] as num?)?.toInt() ?? 0;
         final repId = local['rep_id']?.toString() ?? '';
+        final recordType = local['record_type']?.toString() ?? 'audit';
+        final rawBatchDate = local['batch_date']?.toString().trim();
+        final parsedBatchDate =
+            (rawBatchDate != null && rawBatchDate.isNotEmpty)
+                ? DateTime.tryParse(rawBatchDate)
+                : null;
+        final batchId = local['batch_id']?.toString() ?? '';
+        final localCustomer = local['customer_name']?.toString().trim() ?? '';
+        final localWCode =
+            (local['W_CODE'] ?? local['w_code'])?.toString().trim() ?? '';
+        final localWName =
+            (local['W_NAME'] ?? local['w_name'])?.toString().trim() ?? '';
 
-        // تجنب تكرار السجل إذا كان قد تم جلبه من السحابة بنفس المندوب والصنف والكمية خلال دقيقة
-        final alreadyInCombined = combined.any(
-          (r) =>
+        // مطابقة 1-إلى-1 مع سجل السحابة لإلحاق تاريخ الصنف/الدفعة وكمية العبوات دون دمج الدفعات المتعددة
+        int matchIdx = -1;
+        for (int i = 0; i < combined.length; i++) {
+          if (matchedCombinedIndices.contains(i)) continue;
+          final r = combined[i];
+          if (r.recordType == recordType &&
               r.productCode == sku &&
               r.cartonQty == qty &&
               r.repId == repId &&
-              r.timestamp.difference(dt).inMinutes.abs() < 2,
-        );
-        if (!alreadyInCombined && qty > 0) {
+              r.timestamp.difference(dt).inMinutes.abs() < 2) {
+            matchIdx = i;
+            break;
+          }
+        }
+
+        if (matchIdx != -1) {
+          matchedCombinedIndices.add(matchIdx);
+          final existing = combined[matchIdx];
+          combined[matchIdx] = existing.copyWith(
+            customerName: (existing.customerName == 'عميل ميداني عام' &&
+                    localCustomer.isNotEmpty)
+                ? localCustomer
+                : existing.customerName,
+            wCode: localWCode.isNotEmpty ? localWCode : existing.wCode,
+            wName: localWName.isNotEmpty ? localWName : existing.wName,
+            packQty: packQty > 0 ? packQty : existing.packQty,
+            batchDate: parsedBatchDate ?? existing.batchDate,
+            batchId: batchId.isNotEmpty ? batchId : existing.batchId,
+          );
+        } else if (qty > 0 || packQty > 0) {
           final product = AlRabieCatalog.findBySkuOrId(sku) ??
               AlRabieCatalog.items.first;
           final localBranch = local['branch_name']?.toString() ?? 'فرع صنعاء';
-          final localWCode =
-              (local['W_CODE'] ?? local['w_code'])?.toString().trim() ?? '';
           final resolvedWh = OnyxWarehouseModel.resolveDefaultWarehouse(
             wCode: localWCode.isNotEmpty ? localWCode : null,
             branchName: localBranch,
@@ -371,14 +446,15 @@ class _ReportsPageState extends State<ReportsPage> {
             FieldReportRecord(
               id: local['reference_no']?.toString() ??
                   'LOC-${dt.millisecondsSinceEpoch}',
-              recordType: local['record_type']?.toString() ?? 'audit',
+              recordType: recordType,
               repId: repId,
               repName: local['rep_name']?.toString() ?? 'مندوب ميداني',
               repUsername: local['rep_username']?.toString() ?? '',
               branchId: 1,
               branchName: localBranch,
-              customerName:
-                  local['customer_name']?.toString() ?? 'عميل ميداني عام',
+              customerName: localCustomer.isNotEmpty
+                  ? localCustomer
+                  : 'عميل ميداني عام',
               productCode: product.code,
               productName: product.name,
               category: product.category,
@@ -387,8 +463,10 @@ class _ReportsPageState extends State<ReportsPage> {
               status: 'محفوظ',
               timestamp: dt,
               wCode: resolvedWh.wCode,
-              wName: (local['W_NAME'] ?? local['w_name'])?.toString().trim() ??
-                  resolvedWh.wName,
+              wName: localWName.isNotEmpty ? localWName : resolvedWh.wName,
+              packQty: packQty,
+              batchDate: parsedBatchDate,
+              batchId: batchId,
             ),
           );
         }
@@ -735,6 +813,125 @@ class _ReportsPageState extends State<ReportsPage> {
     return '$y-$m-$d  $hh:$mm';
   }
 
+  String _formatDateOnly(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  String _followUpHorizonLabel(DateTime? batchDate, DateTime referenceDate) {
+    if (batchDate == null) return 'غير محدد';
+    final cleanRef = DateTime(
+      referenceDate.year,
+      referenceDate.month,
+      referenceDate.day,
+    );
+    final cleanBatch = DateTime(batchDate.year, batchDate.month, batchDate.day);
+    final days = cleanBatch.difference(cleanRef).inDays;
+    if (days < 0) return 'منتهي / سابق';
+    if (days <= 90) return 'متابعة عاجلة (0 - 3 أشهر)';
+    if (days <= 180) return 'ضمن نطاق 3 - 6 أشهر';
+    return 'أكثر من 6 أشهر';
+  }
+
+  /// بناء ورقة التفاصيل الزمنية لتواريخ المنافذ والأصناف والكميات (لمتابعة حركة 3 إلى 6 أشهر)
+  ExcelWorksheetData _buildOutletDatesDetailSheet(
+    List<FieldReportRecord> records,
+    DateTime now,
+  ) {
+    final List<FieldReportRecord> auditRecords = records
+        .where((r) => r.isAudit)
+        .toList()
+      ..sort((a, b) {
+        final outletCmp = a.customerName.compareTo(b.customerName);
+        if (outletCmp != 0) return outletCmp;
+        final codeCmp = a.productCode.compareTo(b.productCode);
+        if (codeCmp != 0) return codeCmp;
+        if (a.batchDate == null && b.batchDate == null) {
+          return b.timestamp.compareTo(a.timestamp);
+        }
+        if (a.batchDate == null) return 1;
+        if (b.batchDate == null) return -1;
+        return a.batchDate!.compareTo(b.batchDate!);
+      });
+
+    final int auditTotalCartons =
+        auditRecords.fold<int>(0, (sum, r) => sum + r.cartonQty);
+    final int uniqueOutletsCount =
+        auditRecords.map((r) => r.customerName).toSet().length;
+    final int uniqueAuditItemsCount =
+        auditRecords.map((r) => r.productCode).toSet().length;
+
+    final List<List<ExcelCellValue>> detailRows = <List<ExcelCellValue>>[
+      <ExcelCellValue>[
+        ExcelCellValue.text(
+          'الجدول التفصيلي لتواريخ المنافذ والأصناف والكميات (${_formatDateTime(now)})',
+          styleIndex: 2,
+        ),
+      ],
+      <ExcelCellValue>[
+        ExcelCellValue.text(
+          'عدد السجلات/الدفعات: ${auditRecords.length} | إجمالي الكراتين: $auditTotalCartons | المنافذ: $uniqueOutletsCount | الأصناف: $uniqueAuditItemsCount',
+          styleIndex: 2,
+        ),
+      ],
+      const <ExcelCellValue>[
+        ExcelCellValue.text('المنفذ / البقالة', styleIndex: 1),
+        ExcelCellValue.text('الفرع', styleIndex: 1),
+        ExcelCellValue.text('كود المخزن (W_CODE)', styleIndex: 1),
+        ExcelCellValue.text('رقم الصنف (I_CODE)', styleIndex: 1),
+        ExcelCellValue.text('اسم الصنف', styleIndex: 1),
+        ExcelCellValue.text('تاريخ الصنف / الدفعة', styleIndex: 1),
+        ExcelCellValue.text('الكمية (كرتون)', styleIndex: 1),
+        ExcelCellValue.text('الكمية (عبوة)', styleIndex: 1),
+        ExcelCellValue.text('متابعة الحركة (3-6 أشهر)', styleIndex: 1),
+        ExcelCellValue.text('المندوب', styleIndex: 1),
+        ExcelCellValue.text('تاريخ الجرد', styleIndex: 1),
+      ],
+      if (auditRecords.isEmpty)
+        const <ExcelCellValue>[
+          ExcelCellValue.text('لا توجد سجلات جرد ضمن الفلترة الحالية'),
+        ]
+      else
+        ...auditRecords.map(
+          (r) => <ExcelCellValue>[
+            ExcelCellValue.text(r.customerName),
+            ExcelCellValue.text(r.branchName),
+            ExcelCellValue.text(r.wCode),
+            ExcelCellValue.text(r.productCode),
+            ExcelCellValue.text(r.productName),
+            ExcelCellValue.text(
+              r.batchDate != null ? _formatDateOnly(r.batchDate!) : 'غير محدد',
+            ),
+            ExcelCellValue.number(r.cartonQty),
+            ExcelCellValue.number(r.packQty),
+            ExcelCellValue.text(_followUpHorizonLabel(r.batchDate, now)),
+            ExcelCellValue.text(r.repName),
+            ExcelCellValue.text(_formatDateTime(r.timestamp)),
+          ],
+        ),
+    ];
+
+    return ExcelWorksheetData(
+      sheetName: 'تفاصيل تواريخ المنافذ',
+      rows: detailRows,
+      columnWidths: const <double>[
+        26,
+        18,
+        16,
+        16,
+        34,
+        18,
+        15,
+        14,
+        24,
+        22,
+        18,
+      ],
+    );
+  }
+
   /// تصدير وتحميل التقرير المفلتر كملف Excel فعلي (`.xlsx`) داعم للعربية مع إبقاء خيار النسخ
   Future<void> _exportOrShareFilteredReport(
     List<FieldReportRecord> records,
@@ -787,6 +984,9 @@ class _ReportsPageState extends State<ReportsPage> {
       ),
     ];
 
+    final ExcelWorksheetData outletDatesDetailSheet =
+        _buildOutletDatesDetailSheet(records, now);
+
     Future<String?> downloadExcelFile() async {
       return ExcelExporter.exportAndDownloadXlsx(
         fileName: fileName,
@@ -804,6 +1004,7 @@ class _ReportsPageState extends State<ReportsPage> {
           15,
           14,
         ],
+        extraSheets: <ExcelWorksheetData>[outletDatesDetailSheet],
       );
     }
 
@@ -1762,6 +1963,17 @@ class _ReportsPageState extends State<ReportsPage> {
                                           icon: Icons.storefront_outlined,
                                           label: record.customerName,
                                         ),
+                                        if (record.batchDate != null)
+                                          _InfoMetaBadge(
+                                            icon: Icons.event_available_rounded,
+                                            label:
+                                                'تاريخ الصنف: ${_formatDateOnly(record.batchDate!)}',
+                                          ),
+                                        if (record.packQty > 0)
+                                          _InfoMetaBadge(
+                                            icon: Icons.inventory_2_outlined,
+                                            label: '${record.packQty} عبوة',
+                                          ),
                                       ],
                                     ),
                                   ],

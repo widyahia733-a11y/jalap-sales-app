@@ -61,6 +61,8 @@ class OfflineSyncService {
   static const String _keyOrdersCache = 'jalap_cache_orders_clean_v12';
   static const String _keyCustomersCache = 'jalap_cache_customers_clean_v12';
   static const String _keyReportsCache = 'jalap_cache_reports_v13';
+  static const String _keyAuditBatchesCache =
+      'jalap_cache_inventory_audit_batches_v1';
   static const String _keySyncQueue = 'jalap_sync_queue_v13';
   static const String _keyCatalogSyncedToSupabase = 'jalap_alrabie_supabase_synced_v3';
   static const String _keyCustomerOnyxMeta = 'jalap_onyx_customers_meta_v1';
@@ -86,6 +88,8 @@ class OfflineSyncService {
 
   /// مؤشر تفاعلي لعدد العمليات المنتظرة في طابور المزامنة (Sync Queue)
   final ValueNotifier<int> pendingSyncCountNotifier = ValueNotifier<int>(0);
+
+  int _syncOpSequence = 0;
 
   bool get isOnline => isOnlineNotifier.value;
   int get pendingSyncCount => pendingSyncCountNotifier.value;
@@ -228,6 +232,16 @@ class OfflineSyncService {
 
   List<Map<String, dynamic>> getCachedReportRecords() {
     return _readJsonList(_keyReportsCache);
+  }
+
+  /// حفظ دفعات الجرد المتعددة حسب (المنفذ + الصنف + التاريخ) محلياً دون استبدال أو دمج
+  Future<void> saveAuditBatches(List<Map<String, dynamic>> batches) async {
+    await _saveJsonList(_keyAuditBatchesCache, batches);
+  }
+
+  /// استرجاع كافة دفعات الجرد المحفوظة محلياً حسب (المنفذ + الصنف)
+  List<Map<String, dynamic>> getCachedAuditBatches() {
+    return _readJsonList(_keyAuditBatchesCache);
   }
 
   // ===========================================================================
@@ -661,8 +675,9 @@ class OfflineSyncService {
 
     // حفظ العملية في طابور المزامنة المحلي (Sync Queue)
     final currentQueue = getPendingQueue();
+    final seq = _syncOpSequence++;
     final newOp = SyncQueueOperation(
-      id: 'SYNC-${DateTime.now().millisecondsSinceEpoch}',
+      id: 'SYNC-${DateTime.now().millisecondsSinceEpoch}-$seq',
       table: table,
       action: 'insert',
       payload: normalizedPayload,
