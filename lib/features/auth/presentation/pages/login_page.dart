@@ -53,7 +53,8 @@ class _LoginPageState extends State<LoginPage> {
           .from(AppConstants.tableUsersProfiles)
           .select(
             'id, username, full_name, phone, role, branch_id, is_active, created_at',
-          );
+          )
+          .order('created_at', ascending: false);
 
       Map<String, dynamic>? matchedRow;
 
@@ -68,52 +69,54 @@ class _LoginPageState extends State<LoginPage> {
         }
       }
 
-      // 2. مطابقة باسم المستخدم أو البريد الإلكتروني أو رمز المندوب (REPRS_CODE)
-      if (matchedRow == null) {
+      // مساعد داخلي لاختيار الصف النشط أولاً قبل أي صف معطّل متطابق بالاسم أو الدور
+      Map<String, dynamic>? pickPreferringActive(
+        bool Function(Map<String, dynamic>) predicate,
+      ) {
+        Map<String, dynamic>? inactiveFallback;
         for (final r in rows) {
-          if (r is Map<String, dynamic>) {
-            final rowId = r['id']?.toString() ?? '';
-            final rowUsername =
-                (r['username']?.toString() ?? '').trim().toLowerCase();
-            final rowUsernamePart = rowUsername.contains('@')
-                ? rowUsername.split('@').first
-                : rowUsername;
-            final meta = repOnyxMeta[rowId];
-            final rowReprsCode =
-                (meta?['REPRS_CODE']?.toString() ?? '').trim().toLowerCase();
-
-            if (rowUsername == normalized ||
-                rowUsername == usernamePart ||
-                rowUsernamePart == normalized ||
-                rowUsernamePart == usernamePart ||
-                (rowReprsCode.isNotEmpty && rowReprsCode == normalized)) {
-              matchedRow = r;
-              break;
-            }
+          if (r is Map<String, dynamic> && predicate(r)) {
+            final isAct = r['is_active'] != false;
+            if (isAct) return r;
+            inactiveFallback ??= r;
           }
         }
+        return inactiveFallback;
       }
+
+      // 2. مطابقة باسم المستخدم أو البريد الإلكتروني أو رمز المندوب (REPRS_CODE)
+      matchedRow ??= pickPreferringActive((r) {
+        final rowId = r['id']?.toString() ?? '';
+        final rowUsername =
+            (r['username']?.toString() ?? '').trim().toLowerCase();
+        final rowUsernamePart = rowUsername.contains('@')
+            ? rowUsername.split('@').first
+            : rowUsername;
+        final meta = repOnyxMeta[rowId];
+        final rowReprsCode =
+            (meta?['REPRS_CODE']?.toString() ?? '').trim().toLowerCase();
+
+        return rowUsername == normalized ||
+            rowUsername == usernamePart ||
+            rowUsernamePart == normalized ||
+            rowUsernamePart == usernamePart ||
+            (rowReprsCode.isNotEmpty && rowReprsCode == normalized);
+      });
 
       // 3. مطابقة البريد الرسمي للمشرف أو المندوب بحسابات جدول users_profiles المعتمدة
       if (matchedRow == null) {
-        if (normalized == AppConstants.defaultAdminEmail) {
-          for (final r in rows) {
-            if (r is Map<String, dynamic> &&
-                (r['role']?.toString() == 'admin' ||
-                    r['username']?.toString() == 'admin_master')) {
-              matchedRow = r;
-              break;
-            }
-          }
-        } else if (normalized == AppConstants.defaultSalesEmail) {
-          for (final r in rows) {
-            if (r is Map<String, dynamic> &&
-                (r['username']?.toString() == 'rep_sanaa' ||
-                    r['role']?.toString() == 'sales_rep')) {
-              matchedRow = r;
-              break;
-            }
-          }
+        if (normalized == AppConstants.defaultAdminEmail.toLowerCase()) {
+          matchedRow = pickPreferringActive(
+            (r) =>
+                r['role']?.toString() == 'admin' ||
+                r['username']?.toString() == 'admin_master',
+          );
+        } else if (normalized == AppConstants.defaultSalesEmail.toLowerCase()) {
+          matchedRow = pickPreferringActive(
+            (r) =>
+                r['username']?.toString() == 'rep_sanaa' ||
+                r['role']?.toString() == 'sales_rep',
+          );
         }
       }
 
@@ -148,7 +151,7 @@ class _LoginPageState extends State<LoginPage> {
     final String normalizedId = identifier.toLowerCase();
 
     // إيقاف بيانات المشرف القديمة نهائياً وعدم قبولها حتى لو كانت ما زالت في أي جلسة أو Auth
-    if (normalizedId == 'admin@jalap.com') {
+    if (normalizedId == 'admin@jalap.com' || normalizedId == 'admin_master') {
       if (mounted) {
         setState(() => _isLoading = false);
       }
@@ -191,9 +194,15 @@ class _LoginPageState extends State<LoginPage> {
       );
 
       if (userProfile == null) {
+        if (authVerified) {
+          try {
+            await supabase.auth.signOut();
+          } catch (_) {}
+        }
         _showStatusSnackBar(
-          message:
-              'بيانات الدخول غير صحيحة. يرجى التأكد من البريد الإلكتروني / اسم المستخدم وكلمة المرور.',
+          message: authVerified
+              ? 'تم التحقق من الهوية، لكن تعذّر قراءة ملف المستخدم من (users_profiles). يرجى مراجعة سياسات RLS في Supabase.'
+              : 'بيانات الدخول غير صحيحة. يرجى التأكد من البريد الإلكتروني / اسم المستخدم وكلمة المرور.',
           isError: true,
         );
         return;
