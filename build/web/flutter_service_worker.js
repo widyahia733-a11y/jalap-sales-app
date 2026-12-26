@@ -53,7 +53,7 @@ const RESOURCES = {"assets/AssetManifest.bin": "473b47438919e9fae997964a38301236
 "icons/Icon-maskable-512.png": "301a7604d45b3e739efc881eb04896ea",
 "index.html": "9b673681b9bb6cfa7bdb4d84f959b0af",
 "/": "9b673681b9bb6cfa7bdb4d84f959b0af",
-"main.dart.js": "b0d3ce3387f04eb463b98069b4d91460",
+"main.dart.js": "9e74f54d38c2abfbf03b92b7b05bf063",
 "manifest.json": "ccc26f33d847072662e11d6c8e446515",
 "version.json": "f912b115b4989a57a09755c3a04cef53",
 "_headers": "b49802eaea994f526d30024e7d6dc5c7",

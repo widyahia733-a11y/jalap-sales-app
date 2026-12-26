@@ -147,6 +147,19 @@ class _LoginPageState extends State<LoginPage> {
     final String password = _passwordController.text;
     final String normalizedId = identifier.toLowerCase();
 
+    // إيقاف بيانات المشرف القديمة نهائياً وعدم قبولها حتى لو كانت ما زالت في أي جلسة أو Auth
+    if (normalizedId == 'admin@jalap.com') {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+      _showStatusSnackBar(
+        message:
+            'بيانات الدخول غير صحيحة. يرجى التأكد من البريد الإلكتروني / اسم المستخدم وكلمة المرور.',
+        isError: true,
+      );
+      return;
+    }
+
     try {
       final SupabaseClient supabase = Supabase.instance.client;
       User? authUser;
@@ -187,23 +200,33 @@ class _LoginPageState extends State<LoginPage> {
       }
 
       // 3. التحقق الموحد من كلمة المرور لحسابات Supabase Auth و users_profiles
-      final String? customSavedPassword =
-          await OfflineSyncService.instance.getSavedRepPassword(
-        repId: userProfile.id,
-        username: userProfile.username,
-        identifier: identifier,
-        reprsCode: userProfile.effectiveReprsCode,
-      );
-
       final bool isPasswordValid;
-      if (customSavedPassword != null) {
-        // إذا تم تعيين أو تحديث كلمة مرور مخصصة للمندوب فتكون هي المرجع المعتمد
-        isPasswordValid = password == customSavedPassword;
-      } else if (authVerified) {
-        // تم التحقق عبر Supabase Auth مباشرة
-        isPasswordValid = true;
+      if (userProfile.isAdmin) {
+        // حصر دخول المشرف بالبريد وكلمة المرور الجديدة المعتمدة فقط
+        final bool isAllowedAdminEmail =
+            normalizedId == AppConstants.defaultAdminEmail.toLowerCase();
+        final bool isAllowedAdminPass =
+            (authVerified || password == AppConstants.defaultPassword) &&
+                password != '123456';
+        isPasswordValid = isAllowedAdminEmail && isAllowedAdminPass;
       } else {
-        isPasswordValid = password == AppConstants.defaultPassword;
+        final String? customSavedPassword =
+            await OfflineSyncService.instance.getSavedRepPassword(
+          repId: userProfile.id,
+          username: userProfile.username,
+          identifier: identifier,
+          reprsCode: userProfile.effectiveReprsCode,
+        );
+
+        if (customSavedPassword != null) {
+          // إذا تم تعيين أو تحديث كلمة مرور مخصصة للمندوب فتكون هي المرجع المعتمد
+          isPasswordValid = password == customSavedPassword;
+        } else if (authVerified) {
+          // تم التحقق عبر Supabase Auth مباشرة
+          isPasswordValid = true;
+        } else {
+          isPasswordValid = password == '123456';
+        }
       }
 
       if (!isPasswordValid) {

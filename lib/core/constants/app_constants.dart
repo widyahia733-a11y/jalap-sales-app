@@ -74,9 +74,9 @@ class AppConstants {
   // ===========================================================================
   // بيانات الحسابات التجريبية الافتراضية لتسهيل الدخول الميداني الفوري
   // ===========================================================================
-  static const String defaultAdminEmail = 'admin@jalap.com';
+  static const String defaultAdminEmail = 'jlp_adm_8h78sh@jalap.com';
   static const String defaultSalesEmail = 'rep@jalap.com';
-  static const String defaultPassword = '123456';
+  static const String defaultPassword = '97192027';
 
   // ===========================================================================
   // أسماء الجداول السبعة المعتمدة في قاعدة البيانات (Database Tables)
